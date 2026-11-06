@@ -54,8 +54,27 @@ const MORE_ICONS = [{
   path: 'M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z'
 }];
 const MORE_COLORS = ['#ff2d55', '#5856d6', '#a2845e', '#8e8e93', '#ffcc00', '#30d158'];
-const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAY_NAMES = ["M", "T", "W", "T", "F", "S", "S"];
+const MONTH_NAMES_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_NAMES_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+const WEEKDAY_NAMES_EN = ["M", "T", "W", "T", "F", "S", "S"];
+const WEEKDAY_NAMES_ES = ["L", "M", "M", "J", "V", "S", "D"];
+// Mutable on purpose: setUiLang() swaps their contents so every existing
+// MONTH_NAMES[i] / WEEKDAY_NAMES lookup follows the app language.
+const MONTH_NAMES = MONTH_NAMES_EN.slice();
+const WEEKDAY_NAMES = WEEKDAY_NAMES_EN.slice();
+// Current UI language, set once per render from state.language.
+let CUR_LANG = 'en';
+// cap('texto') → 'Texto' (labels used to be forced to UPPERCASE by CSS).
+const cap = x => typeof x === 'string' && x ? x.charAt(0).toUpperCase() + x.slice(1) : x;
+// LX('English', 'Español') — pick the string for the current UI language.
+const LX = (en, es) => CUR_LANG === 'es' ? es : en;
+function setUiLang(lang) {
+  const next = lang === 'es' ? 'es' : 'en';
+  if (next === CUR_LANG && MONTH_NAMES[0] === (next === 'es' ? 'Ene' : 'Jan')) return;
+  CUR_LANG = next;
+  MONTH_NAMES.splice(0, 12, ...(next === 'es' ? MONTH_NAMES_ES : MONTH_NAMES_EN));
+  WEEKDAY_NAMES.splice(0, 7, ...(next === 'es' ? WEEKDAY_NAMES_ES : WEEKDAY_NAMES_EN));
+}
 const STORAGE_KEY = 'pf_data_v2';
 
 /* category icons (auto-guessed from name) */
@@ -542,7 +561,7 @@ function goalEta(remaining, contributors, today) {
 // real pace, not just their own contribution).
 function goalMonthlyShare(st, c, goal) {
   if (goal.target > 0 && goalCurrentTotal(goal, st.investments) >= goal.target) return 0;
-  const percent = goal.mode === 'manual' ? goal.percent || 0 : c.autoPercentEach;
+  const percent = goal.mode === 'manual' ? goal.percent || 0 : c.autoPercentFor(goal);
   return c.boostedAvailable * (percent / 100) + (c.assignedByGoal[goal.id] || 0);
 }
 function goalOthersTotal(goal) {
@@ -550,6 +569,11 @@ function goalOthersTotal(goal) {
     var who = e.by || (typeof e.label === 'string' && e.label.indexOf('@') > -1 ? e.label.split('·')[0].trim() : null);
     return a + (who ? (e.amount || 0) : 0);
   }, 0);
+}
+// A sparkline only says something once the line actually moves; a flat line
+// with no history just looks like a broken chart.
+function sparkHasShape(arr) {
+  return Array.isArray(arr) && arr.some(v => Math.abs(v - arr[0]) > 0.005);
 }
 function buildGoalSparkline(goal, monthlyBoosted, today) {
   const N = 6;
@@ -942,7 +966,37 @@ function computeCtx(s) {
   const autoGoalCount = s.goals.filter(g => g.mode !== 'manual' && goalActive(g)).length;
   const autoInvCount = invs.filter(i => effInvMode(i) === 'auto').length;
   const autoCount = Math.max(autoGoalCount + autoInvCount, 1);
-  const autoPercentEach = Math.max(100 - manualPercentTotal, 0) / autoCount;
+  // Auto split: goals with a target date get the % they need to arrive on time first
+  // (scaled down if the pool can't cover them all). What's left is shared evenly by the
+  // other auto goals and auto funds. If every auto claimant has a date, the leftover is
+  // shared among them so they simply finish early.
+  const autoPool = Math.max(100 - manualPercentTotal, 0);
+  const autoPercentByGoal = {};
+  const todayCtx = new Date();
+  const datedNeeds = [];
+  s.goals.forEach(g => {
+    if (g.mode === 'manual' || !goalActive(g) || !g.customDate) return;
+    const cd = new Date(g.customDate + 'T00:00:00');
+    if (isNaN(cd.getTime()) || cd <= todayCtx) return;
+    const remaining = Math.max((g.target || 0) - goalCurrentTotal(g, s.investments), 0);
+    const needPerMonth = remaining / monthsBetween(todayCtx, cd);
+    const needPct = boostedAvailable > 0 ? needPerMonth / boostedAvailable * 100 : 0;
+    datedNeeds.push({ id: g.id, needPct });
+  });
+  const datedTotal = datedNeeds.reduce((a, d) => a + d.needPct, 0);
+  const datedScale = datedTotal > autoPool && datedTotal > 0 ? autoPool / datedTotal : 1;
+  datedNeeds.forEach(d => { autoPercentByGoal[d.id] = d.needPct * datedScale; });
+  const datedUsed = datedNeeds.reduce((a, d) => a + autoPercentByGoal[d.id], 0);
+  const undatedCount = autoGoalCount - datedNeeds.length + autoInvCount;
+  let autoPercentEach;
+  if (undatedCount > 0) {
+    autoPercentEach = Math.max(autoPool - datedUsed, 0) / undatedCount;
+  } else {
+    const extraEach = datedNeeds.length ? Math.max(autoPool - datedUsed, 0) / datedNeeds.length : 0;
+    datedNeeds.forEach(d => { autoPercentByGoal[d.id] += extraEach; });
+    autoPercentEach = autoPool / autoCount;
+  }
+  const autoPercentFor = g => autoPercentByGoal[g.id] != null ? autoPercentByGoal[g.id] : autoPercentEach;
   const assignedByGoal = {};
   s.hustles.forEach(h => {
     if (h.goalId) assignedByGoal[h.goalId] = (assignedByGoal[h.goalId] || 0) + (h.amount || 0);
@@ -958,6 +1012,7 @@ function computeCtx(s) {
     manualPercentTotal,
     autoCount,
     autoPercentEach,
+    autoPercentFor,
     assignedByGoal,
     effInvMode,
     effInvPercent,
@@ -1473,7 +1528,7 @@ const STRINGS = {
     withdrawMineTooMuch: 'Solo puedes retirar lo que tú aportaste',
     withdrawMineWarn: 'Solo puedes retirar lo que tú aportaste. Quedará marcado en rojo en el historial y el dueño de la meta lo verá.',
     savingsMonthly: 'del ahorro mensual',
-    leftThisMonth: 'falta asignar',
+    leftThisMonth: 'por asignar',
     doneThisMonth: 'completo este mes',
     reachGoalIn: 'Lograrás tu meta en',
     perMo: '/mes',
@@ -1585,7 +1640,7 @@ const STRINGS = {
     moreMenuDesc: 'Exportar/importar datos, enviar comentarios, reiniciar',
     tabIntroHome: 'Aquí ves tu dinero de un vistazo. El anillo muestra tu gasto contra el presupuesto de este mes. Pon tu ingreso arriba, y revisa esta pantalla seguido.',
     tabIntroGoals: 'Pon metas de ahorro y ve exactamente cómo se reparte tu dinero mensual entre ellas. Registra un depósito cuando quieras, o pon una fecha objetivo para ver qué necesitas hacer para lograrla.',
-    tabIntroExpenses: 'Toca cualquier día del calendario para registrar lo que gastaste, o planifica con anticipación. Marca las categorías como "Fixed" si siempre es el mismo monto — esas se autocompletan.',
+    tabIntroExpenses: 'Toca cualquier día del calendario para registrar lo que gastaste, o planifica con anticipación. Marca las categorías como "Fijo" si siempre es el mismo monto — esas se autocompletan.',
     tabIntroExtra: 'Registra aquí tus ingresos extra. Asígnalos a una meta, y cada mes que toques "Check in" se suma al ahorro de esa meta.',
     tabIntroInvest: 'Registra lo que está creciendo fuera de tus metas. Solo pon cuánto invertiste y cuánto vale hoy — actualízalo cada cierto tiempo.'
   }
@@ -1822,6 +1877,9 @@ function App() {
   // Free-form text buffer while editing, so decimals ("1234.5") survive typing —
   // deriving the value from state on every keystroke was eating the decimal point.
   const [myShareEdit, setMyShareEdit] = useState('');
+  // Sheet that asks what happened when a goal's saved amount changes, and the
+  // "move money to another goal" sheet. { goalId, mode: 'up'|'down'|'move', amount, toId, picking }
+  const [goalMove, setGoalMove] = useState(null);
   const [showColorPopup, setShowColorPopup] = useState(false);
   const [showIconPopup, setShowIconPopup] = useState(false);
   const [showReminderPopup, setShowReminderPopup] = useState(false);
@@ -2393,7 +2451,7 @@ function App() {
       return;
     }
     if (!authEmail || !authPassword) {
-      setAuthError('Enter your email and password.');
+      setAuthError(LX('Enter your email and password.', 'Escribe tu correo y contraseña.'));
       return;
     }
     setAuthError('');
@@ -2415,11 +2473,11 @@ function App() {
       return;
     }
     if (!authEmail || !authPassword) {
-      setAuthError('Enter an email and password.');
+      setAuthError(LX('Enter an email and password.', 'Escribe un correo y una contraseña.'));
       return;
     }
     if (authPassword.length < 6) {
-      setAuthError('Password must be at least 6 characters.');
+      setAuthError(LX('Password must be at least 6 characters.', 'La contraseña debe tener al menos 6 caracteres.'));
       return;
     }
     setAuthError('');
@@ -2444,7 +2502,7 @@ function App() {
         // email confirmations disabled on this project -> signed in immediately
         return;
       }
-      setAuthInfo('Check your email to confirm your account, then log in.');
+      setAuthInfo(LX('Check your email to confirm your account, then log in.', 'Revisa tu correo para confirmar tu cuenta y luego inicia sesión.'));
       setAuthMode('login');
     });
   };
@@ -2874,7 +2932,7 @@ function App() {
       if (sbClient && authUser && !syncGuard.current.pulled) return;
       const toSave = buildPersistPayload(state);
       localUpdatedAtRef.current = toSave._updatedAt;
-      storageAdapter.set(STORAGE_KEY, JSON.stringify(toSave)).catch(() => setStorageWarning('Could not save. Your changes might not persist.'));
+      storageAdapter.set(STORAGE_KEY, JSON.stringify(toSave)).catch(() => setStorageWarning(LX('Could not save. Your changes might not persist.', 'No se pudo guardar. Es posible que tus cambios no se mantengan.')));
       if (sbClient && authUser && syncGuard.current.pulled && !syncGuard.current.pulling) {
         setCloudSyncStatus('syncing');
         sbClient.from('user_state').upsert({
@@ -3134,9 +3192,9 @@ function App() {
       const active = g => !(g.target > 0 && goalCurrentTotal(g, s.investments) >= g.target);
       const manualPercentTotal = s.goals.filter(g => g.mode === 'manual' && active(g)).reduce((a, g) => a + (g.percent || 0), 0);
       const autoCount = Math.max(s.goals.filter(g => g.mode !== 'manual' && active(g)).length, 1);
-      const autoPercentEach = Math.max(100 - manualPercentTotal, 0) / autoCount;
+      const autoCtx = computeCtx(s);
       const goals = s.goals.map(g => {
-        const percent = !active(g) ? 0 : g.mode === 'manual' ? g.percent || 0 : autoPercentEach;
+        const percent = !active(g) ? 0 : g.mode === 'manual' ? g.percent || 0 : autoCtx.autoPercentFor(g);
         const share = Math.round(amount * (percent / 100));
         if (share <= 0) return g;
         return {
@@ -3160,14 +3218,14 @@ function App() {
   });
   const addExpenseRow = () => patch(s => ({
     expenseCategories: s.expenseCategories.concat([{
-      name: 'New expense',
+      name: LX('New expense', 'Nuevo gasto'),
       amount: 0,
       fixed: false,
       color: PALETTE[s.expenseCategories.length % PALETTE.length]
     }])
   }));
   const removeExpenseRow = i => {
-    askConfirm("Delete this budget category? This won't remove past logged expenses.", () => patch(s => ({
+    askConfirm(LX("Delete this budget category? This won't remove past logged expenses.", '¿Eliminar esta categoría? Los gastos ya registrados no se borran.'), () => patch(s => ({
       expenseCategories: s.expenseCategories.filter((_, idx) => idx !== i)
     })));
   };
@@ -3339,7 +3397,7 @@ function App() {
       const now = new Date();
       const newGoal = {
         id,
-        name: 'New goal',
+        name: LX('New goal', 'Nueva meta'),
         icon: 'star',
         color: PALETTE[s.goals.length % PALETTE.length],
         target: 1000,
@@ -3564,6 +3622,105 @@ function App() {
       };
     });
   };
+  // Pure: put `amt` into a goal — into its linked fund when it has one, since that's
+  // where the goal's money lives — and log it under this month.
+  const depositInto = (st, goalId, amt, extra) => {
+    const label = MONTH_NAMES[new Date().getMonth()] + ' ' + new Date().getFullYear();
+    const linked = (st.investments || []).find(i => i.goalId === goalId);
+    const goals = st.goals.map(g => g.id !== goalId ? g : {
+      ...g,
+      current: linked ? (g.current || 0) : (g.current || 0) + amt,
+      savingsLog: [Object.assign({ id: Date.now() + Math.random(), label, amount: amt, fundId: linked ? linked.id : undefined }, extra || {})].concat(g.savingsLog || []).slice(0, 60)
+    });
+    if (!linked) return { goals, investments: st.investments };
+    const investments = st.investments.map(i => i.id !== linked.id ? i : {
+      ...i,
+      amount: (i.amount || 0) + amt,
+      currentValue: (i.currentValue || 0) + amt,
+      lastUpdated: todayStr,
+      log: [{ id: Date.now() + Math.random(), amount: amt, date: todayStr }].concat(i.log || []).slice(0, 24)
+    });
+    return { goals, investments };
+  };
+  const depositToGoal = (goalId, amt, extra) => {
+    if (!(amt > 0)) return;
+    patch(st => depositInto(st, goalId, amt, extra));
+  };
+  // Move money between two goals: a withdrawal on one side (undoable like any
+  // withdrawal) and a deposit on the other, each saying where it went / came from.
+  const transferBetweenGoals = (fromId, toId, abs) => {
+    if (!(abs > 0) || fromId === toId) return;
+    patch(st => {
+      const from = st.goals.find(g => g.id === fromId);
+      const to = st.goals.find(g => g.id === toId);
+      if (!from || !to) return {};
+      const amt = Math.min(abs, goalCurrentTotal(from, st.investments));
+      if (!(amt > 0)) return {};
+      const id = Date.now();
+      const r = takeFromGoal(st, fromId, amt, id);
+      if (!r) return {};
+      const outEntry = {
+        id,
+        label: MONTH_NAMES[new Date().getMonth()] + ' ' + new Date().getFullYear(),
+        amount: -amt,
+        kind: 'withdrawal',
+        reason: LX('Moved to ', 'Movido a ') + to.name,
+        transferTo: toId,
+        fundId: r.fundId,
+        fundPart: r.fundPart || undefined
+      };
+      const mid = {
+        ...st,
+        goals: r.goals.map(g => g.id !== fromId ? g : { ...g, savingsLog: [outEntry].concat(g.savingsLog || []).slice(0, 60) }),
+        investments: r.investments
+      };
+      return depositInto(mid, toId, amt, { note: LX('From ', 'Desde ') + from.name, transferFrom: fromId });
+    });
+  };
+  // A plain correction: change the number without logging anything.
+  const silentAdjustGoal = (goalId, delta) => patch(cur => {
+    const g = (cur.goals || []).find(x => x.id === goalId);
+    if (!g || !delta) return {};
+    const linkedList = (cur.investments || []).filter(i => i.goalId === goalId);
+    if (linkedList.length) {
+      const fid = linkedList[0].id;
+      return { investments: cur.investments.map(i => i.id !== fid ? i : Object.assign({}, i, {
+        amount: Math.max((i.amount || 0) + delta, 0),
+        currentValue: Math.max((i.currentValue || 0) + delta, 0)
+      })) };
+    }
+    return { goals: cur.goals.map(x => x.id !== goalId ? x : Object.assign({}, x, { current: Math.max((x.current || 0) + delta, 0) })) };
+  });
+  // Money taken out of a goal for something unplanned: a withdrawal on the goal and a
+  // one-off expense so it shows up in this month's spending too.
+  const withdrawAsExpense = (goalId, abs) => {
+    const goal = state.goals.find(g => g.id === goalId);
+    if (!goal || !(abs > 0)) return;
+    registerWithdrawal(goalId, abs, LX('Unexpected expense', 'Gasto inesperado'));
+    const d = new Date();
+    patch(st => ({
+      expenseLog: st.expenseLog.concat([{
+        id: Date.now() + 1,
+        date: todayStr,
+        year: d.getFullYear(),
+        month: d.getMonth(),
+        day: d.getDate(),
+        amount: abs,
+        name: LX('Unexpected (from ', 'Imprevisto (de ') + goal.name + ')',
+        recurring: false
+      }])
+    }));
+  };
+  // Closing the "Current" editor: work out how much it changed and ask what it was.
+  const commitCurrentEdit = goalId => {
+    setEditingCurrent(false);
+    const g = state.goals.find(x => x.id === goalId);
+    if (!g) return;
+    const newMine = parseFloat(myShareEdit) || 0;
+    const delta = Math.round((newMine - (goalCurrentTotal(g, state.investments) - goalOthersTotal(g))) * 100) / 100;
+    if (Math.abs(delta) < 0.01) return;
+    setGoalMove({ goalId, mode: delta > 0 ? 'up' : 'down', amount: Math.abs(delta), toId: null, picking: false });
+  };
   const removeSavingsLogEntry = (goalId, entryId) => patch(s => {
     const goal = s.goals.find(g => g.id === goalId);
     const entry = goal && (goal.savingsLog || []).find(e => e.id === entryId);
@@ -3646,7 +3803,7 @@ function App() {
     // Checking in a hustle writes an entry into its linked goal. Deleting the hustle
     // has to take those entries (and the money they added) back out — otherwise the
     // goal keeps counting an extra that no longer exists.
-    askConfirm('Delete this side hustle? Its streak history and anything it added to a goal will be removed.', () => patch(s => ({
+    askConfirm(LX('Delete this side hustle? Its streak history and anything it added to a goal will be removed.', '¿Eliminar este ingreso extra? Se borrará su historial y lo que haya sumado a una meta.'), () => patch(s => ({
       hustles: s.hustles.filter(h => h.id !== id),
       goals: (s.goals || []).map(g => {
         const drop = (g.savingsLog || []).filter(e => String(e.hustleId) === String(id));
@@ -3707,7 +3864,7 @@ function App() {
     patch(s => ({
       investments: s.investments.concat([{
         id,
-        name: name || 'New investment',
+        name: name || LX('New investment', 'Nueva inversión'),
         fund: '',
         amount: 0,
         currentValue: 0,
@@ -3875,7 +4032,7 @@ function App() {
     skippedBudgetSetup: true
   });
   const resetApp = () => {
-    askConfirm('Reset the app? This deletes everything — goals, expenses, investments, all of it. This cannot be undone.', () => {
+    askConfirm(LX('Reset the app? This deletes everything — goals, expenses, investments, all of it. This cannot be undone.', '¿Reiniciar la app? Se borra todo: metas, gastos, inversiones. No se puede deshacer.'), () => {
       const fresh = defaultState();
       fresh.hasSeenWelcome = true;
       const payload = buildPersistPayload(fresh);
@@ -3941,9 +4098,9 @@ function App() {
       try {
         const parsed = JSON.parse(reader.result);
         setState(Object.assign(defaultState(), parsed));
-        setImportMessage('Data imported successfully.');
+        setImportMessage(LX('Data imported successfully.', 'Datos importados correctamente.'));
       } catch (err) {
-        setImportMessage('Could not read that file — make sure it\'s a backup exported from this app.');
+        setImportMessage(LX('Could not read that file — make sure it\'s a backup exported from this app.', 'No se pudo leer ese archivo. Asegúrate de que sea una copia exportada desde esta app.'));
       }
       setTimeout(() => setImportMessage(''), 4000);
     };
@@ -3995,7 +4152,7 @@ function App() {
       const gainStr = (gain >= 0 ? '+' : '−') + fmt(Math.abs(gain)) + ' (' + (gain >= 0 ? '+' : '−') + Math.abs(gainPct).toFixed(1) + '%)';
       return '<tr><td>' + esc(inv.name) + '</td><td style="text-align:right">' + fmt(inv.amount) + '</td><td style="text-align:right">' + fmt(inv.currentValue || 0) + '</td><td style="text-align:right">' + esc(gainStr) + '</td><td style="text-align:right;color:#86868b">' + esc(inv.lastUpdated || '—') + '</td></tr>';
     }).join('');
-    const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Financial Report — ' + esc(periodLabel) + '</title>' + '<style>' + 'body{font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;color:#1d1d1f;max-width:680px;margin:40px auto;padding:0 20px;}' + 'h1{font-size:24px;margin-bottom:2px;} .sub{color:#86868b;font-size:13px;margin-bottom:28px;}' + 'h2{font-size:15px;margin-top:32px;margin-bottom:10px;border-bottom:1px solid #e5e5ea;padding-bottom:6px;}' + 'table{width:100%;border-collapse:collapse;font-size:13px;} td,th{padding:7px 4px;border-bottom:1px solid #f0f0f2;text-align:left;}' + '.stats{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px;} .stat{background:#f5f5f7;border-radius:12px;padding:14px 16px;flex:1;min-width:140px;}' + '.stat .l{font-size:11px;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;} .stat .v{font-size:20px;font-weight:700;margin-top:4px;}' + '.note{font-size:11.5px;color:#86868b;margin-top:28px;line-height:1.5;}' + '</style></head><body>' + '<h1>Financial Report</h1><div class="sub">' + esc(periodLabel) + ' · generated ' + esc(todayStr) + '</div>' + '<div class="stats">' + '<div class="stat"><div class="l">Income</div><div class="v">' + fmt(periodIncome) + '</div></div>' + '<div class="stat"><div class="l">Spent</div><div class="v">' + fmt(actualTotal) + '</div></div>' + '<div class="stat"><div class="l">Budget</div><div class="v">' + fmt(plannedTotal) + '</div></div>' + '</div>' + '<h2>Expenses by category</h2><table><tr><th>Category</th><th style="text-align:right">Actual</th><th style="text-align:right">Budget</th></tr>' + rowsHtml(categoryRows) + '<tr><td><b>Non-recurring</b></td><td style="text-align:right"><b>' + fmt(actualNonRecurring) + '</b></td><td></td></tr></table>' + '<h2>Goals</h2><table><tr><th>Goal</th><th style="text-align:right">Deposited this period</th><th style="text-align:right">Saved / Target</th><th style="text-align:right">Progress</th></tr>' + goalsHtml + '</table>' + (s.investments.length ? '<h2>Investments (snapshot)</h2><table><tr><th>Investment</th><th style="text-align:right">Invested</th><th style="text-align:right">Current value</th><th style="text-align:right">Gain</th><th style="text-align:right">Last updated</th></tr>' + investHtml + '</table>' : '') + '<h2>Side hustles</h2><div style="font-size:13px;">Current combined monthly extra income: <b>' + fmt(hustleMonthlyTotal) + '</b>/mo (snapshot as of report date, not a historical total for this period).</div>' + '<div class="note">Income and budget figures reflect your current settings applied across this period — they are not a historical record of what your income or budget actually was in past months. Expense log entries and goal deposits are the actual dated records you logged.</div>' + '</body></html>';
+    const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Financial Report — ' + esc(periodLabel) + '</title>' + '<style>' + 'body{font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;color:#1d1d1f;max-width:680px;margin:40px auto;padding:0 20px;}' + 'h1{font-size:24px;margin-bottom:2px;} .sub{color:#86868b;font-size:13px;margin-bottom:28px;}' + 'h2{font-size:15px;margin-top:32px;margin-bottom:10px;border-bottom:1px solid #e5e5ea;padding-bottom:6px;}' + 'table{width:100%;border-collapse:collapse;font-size:13px;} td,th{padding:7px 4px;border-bottom:1px solid #f0f0f2;text-align:left;}' + '.stats{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px;} .stat{background:#f5f5f7;border-radius:12px;padding:14px 16px;flex:1;min-width:140px;}' + '.stat .l{font-size:11px;color:#86868b;} .stat .v{font-size:20px;font-weight:700;margin-top:4px;}' + '.note{font-size:11.5px;color:#86868b;margin-top:28px;line-height:1.5;}' + '</style></head><body>' + '<h1>Financial Report</h1><div class="sub">' + esc(periodLabel) + ' · generated ' + esc(todayStr) + '</div>' + '<div class="stats">' + '<div class="stat"><div class="l">Income</div><div class="v">' + fmt(periodIncome) + '</div></div>' + '<div class="stat"><div class="l">Spent</div><div class="v">' + fmt(actualTotal) + '</div></div>' + '<div class="stat"><div class="l">Budget</div><div class="v">' + fmt(plannedTotal) + '</div></div>' + '</div>' + '<h2>Expenses by category</h2><table><tr><th>Category</th><th style="text-align:right">Actual</th><th style="text-align:right">Budget</th></tr>' + rowsHtml(categoryRows) + '<tr><td><b>Non-recurring</b></td><td style="text-align:right"><b>' + fmt(actualNonRecurring) + '</b></td><td></td></tr></table>' + '<h2>Goals</h2><table><tr><th>Goal</th><th style="text-align:right">Deposited this period</th><th style="text-align:right">Saved / Target</th><th style="text-align:right">Progress</th></tr>' + goalsHtml + '</table>' + (s.investments.length ? '<h2>Investments (snapshot)</h2><table><tr><th>Investment</th><th style="text-align:right">Invested</th><th style="text-align:right">Current value</th><th style="text-align:right">Gain</th><th style="text-align:right">Last updated</th></tr>' + investHtml + '</table>' : '') + '<h2>Side hustles</h2><div style="font-size:13px;">Current combined monthly extra income: <b>' + fmt(hustleMonthlyTotal) + '</b>/mo (snapshot as of report date, not a historical total for this period).</div>' + '<div class="note">Income and budget figures reflect your current settings applied across this period — they are not a historical record of what your income or budget actually was in past months. Expense log entries and goal deposits are the actual dated records you logged.</div>' + '</body></html>';
     const blob = new Blob([html], {
       type: 'text/html'
     });
@@ -4044,7 +4201,7 @@ function App() {
         H = canvas.height;
       c2.clearRect(0, 0, W, H);
       if (goal) {
-        const percent = goal.mode === 'manual' ? goal.percent || 0 : autoPercentEach;
+        const percent = goal.mode === 'manual' ? goal.percent || 0 : ctx.autoPercentFor(goal);
         const monthlyBoosted = boostedAvailable * (percent / 100) + (assignedByGoal[goal.id] || 0);
         const monthlyBase = baseAvailable * (percent / 100);
         const remaining = Math.max(goal.target - goal.current, 0);
@@ -4122,12 +4279,12 @@ function App() {
       dctx.clearRect(0, 0, DW, DH);
       const cats = [];
       if (totalExpenses > 0) cats.push({
-        label: 'Gastos',
+        label: LX('Expenses', 'Gastos'),
         value: totalExpenses,
         color: '#c7c7cc'
       });
       s.goals.forEach(g => {
-        const percent = g.mode === 'manual' ? g.percent || 0 : autoPercentEach;
+        const percent = g.mode === 'manual' ? g.percent || 0 : ctx.autoPercentFor(g);
         const m = boostedAvailable * (percent / 100) + (assignedByGoal[g.id] || 0);
         if (m > 0) cats.push({
           label: g.name,
@@ -4194,9 +4351,18 @@ function App() {
     }, "Loading…");
   }
   const s = state;
+  setUiLang(s.language);
   // What I've committed monthly to shared goals (my agreed fixed contribution).
   const sharedPlanTotal = sharedGoalsIn.reduce((a, r) => a + planForShare(r), 0);
-  const t = key => STRINGS[s.language] && STRINGS[s.language][key] || STRINGS.en[key] || key;
+  // "Quincena" means the 15th + last day (semimonthly) in Latin America. Paid every
+  // two weeks, the period is just "since your last paycheck".
+  const ES_BIWEEKLY = {
+    spentThisPeriod: 'gastado desde tu último pago',
+    overPeriod: 'Te pasaste del presupuesto de este período de pago.',
+    thisPayPeriod: 'Este período de pago',
+    dueDayHint: 'Pon el día en que pagas cada gasto fijo, así cada período de pago descuenta solo lo que cae en él.'
+  };
+  const t = key => s.language === 'es' && s.payFrequency !== 'semimonthly' && ES_BIWEEKLY[key] || STRINGS[s.language] && STRINGS[s.language][key] || STRINGS.en[key] || key;
   if (sbClient && (s.hasSeenWelcome || showLoginFromWelcome) && !authUser && !authLoading && !bypassAuthGate) {
     const isSignup = authMode === 'signup';
     return /*#__PURE__*/React.createElement("div", {
@@ -4340,7 +4506,7 @@ function App() {
     }), /*#__PURE__*/React.createElement("path", {
       fill: "#EA4335",
       d: "M12 4.77c1.77 0 3.35.61 4.6 1.8l3.44-3.44C17.94 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4 3.12C6.22 6.88 8.87 4.77 12 4.77z"
-    })), s.language === 'es' ? 'Iniciar sesión con Google' : 'Sign in with Google'), authError && /*#__PURE__*/React.createElement("div", {
+    })), isSignup ? LX('Continue with Google', 'Continuar con Google') : LX('Sign in with Google', 'Iniciar sesión con Google')), authError && /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 12,
         color: '#ff3b30',
@@ -4410,7 +4576,7 @@ function App() {
     const cur = goalCurrentTotal(goal, s.investments);
     // A fully-funded goal no longer receives a share of monthly savings.
     const goalDone = goal.target > 0 && cur >= goal.target;
-    const percent = goalDone ? 0 : goal.mode === 'manual' ? goal.percent || 0 : ctx.autoPercentEach;
+    const percent = goalDone ? 0 : goal.mode === 'manual' ? goal.percent || 0 : ctx.autoPercentFor(goal);
     const monthlyBoosted = goalDone ? 0 : ctx.boostedAvailable * (percent / 100) + (ctx.assignedByGoal[goal.id] || 0);
     const remaining = Math.max(goal.target - cur, 0);
     // Whoever I share this goal with has committed a fixed amount every month, and
@@ -4439,7 +4605,7 @@ function App() {
       // Count the months to the date we actually show, or the two would disagree.
       monthsShown = Math.max(monthsBetween(ctx.today, unlockDate), 1);
     }
-    const estDateLabel = estDate ? MONTH_NAMES[estDate.getMonth()] + ' ' + estDate.getFullYear() : 'No savings assigned';
+    const estDateLabel = estDate ? MONTH_NAMES[estDate.getMonth()] + ' ' + estDate.getFullYear() : LX('No savings assigned', 'Sin ahorro asignado');
     const progressPct = goal.target > 0 ? Math.min(100, cur / goal.target * 100) : 0;
     const isCompleted = goal.target > 0 && cur >= goal.target;
     const view = {
@@ -4472,10 +4638,10 @@ function App() {
       const delta = requiredMonthly - monthlyBoosted;
       paceGapPct = requiredMonthly > 0 ? Math.min(100, monthlyBoosted / requiredMonthly * 100) : 100;
       if (delta > 1) {
-        customMsg = 'You need ' + fmt(delta) + ' more per month to reach it by ' + MONTH_NAMES[cd.getMonth()] + ' ' + cd.getFullYear() + '.';
+        customMsg = LX('You need ' + fmt(delta) + ' more per month to reach it by ' + MONTH_NAMES[cd.getMonth()] + ' ' + cd.getFullYear() + '.', 'Te faltan ' + fmt(delta) + ' más al mes para lograrlo en ' + MONTH_NAMES[cd.getMonth()] + ' ' + cd.getFullYear() + '.');
         customMsgColor = '#ff9500';
       } else {
-        customMsg = "You're on track — at this pace you'll get there before that date.";
+        customMsg = LX("You're on track — at this pace you'll get there before that date.", 'Vas bien: a este ritmo llegas antes de esa fecha.');
         customMsgColor = '#34c759';
       }
     }
@@ -4529,7 +4695,7 @@ function App() {
   const totalCurrent = s.goals.reduce((a, g) => a + goalCur(g), 0);
   const totalTarget = s.goals.reduce((a, g) => a + (g.target || 0), 0);
   const overallPct = totalTarget > 0 ? Math.min(100, totalCurrent / totalTarget * 100) : 0;
-  const globalHustleMessage = hustleTotal <= 0 ? 'Add an extra income below to see how many months you can save on your goals.' : 'Your side hustles add up to ' + fmt(hustleTotal) + '/mo extra — assign them to a specific goal or leave them general to split automatically.';
+  const globalHustleMessage = hustleTotal <= 0 ? LX('Add an extra income below to see how many months you can save on your goals.', 'Agrega un ingreso extra abajo para ver cuántos meses puedes ahorrar en tus metas.') : LX('Your side hustles add up to ' + fmt(hustleTotal) + '/mo extra — assign them to a specific goal or leave them general to split automatically.', 'Tus ingresos extra suman ' + fmt(hustleTotal) + '/mes: asígnalos a una meta o déjalos generales para repartirlos solos.');
   const overAllocatedWarning = ctx.manualPercentTotal > 100 ? 'Your manual percentages add up to (' + ctx.manualPercentTotal.toFixed(0) + '%), which is over 100%.' : '';
   const sgSource = s.goals.find(g => g.id === s.selectedGoalId);
   const sg = sgSource ? buildGoalView(sgSource, true) : null;
@@ -4729,7 +4895,7 @@ function App() {
       ];
     };
     return /*#__PURE__*/React.createElement('div', { style: css('background:#fff;border-radius:16px;padding:16px;margin-bottom:14px;') },
-      /*#__PURE__*/React.createElement('div', { style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;') }, t('cardsTitle')),
+      /*#__PURE__*/React.createElement('div', { style: css('font-size:13px;font-weight:600;color:#86868b;') }, t('cardsTitle')),
       !cards.length && /*#__PURE__*/React.createElement('div', { style: css('font-size:12px;color:#86868b;line-height:1.4;margin-top:6px;') }, t('cardsHint')),
       cards.map(card => /*#__PURE__*/React.createElement('div', { key: card.id, style: css('border:1px solid #f0f0f2;border-radius:12px;padding:12px;margin-top:10px;') }, cardBody(card))),
       /*#__PURE__*/React.createElement('button', { onClick: () => setCardSheet(newDraft()), style: css(UI_BTN.inlineSoft + 'margin-top:10px;') }, t('addCard')));
@@ -4814,7 +4980,7 @@ function App() {
     return d >= payPeriod.start && d < payPeriod.end;
   }).reduce((a, e) => a + e.amount, 0) + carryPeriodShare : 0;
   const payPeriodBudget = payPeriod ? periodBudgetOf(s, payPeriod) : 0;
-  const payPeriodDateLabel = payPeriod ? MONTH_NAMES[payPeriod.nextPayday.getMonth()] + ' ' + payPeriod.nextPayday.getDate() : '';
+  const payPeriodDateLabel = payPeriod ? (s.language === 'es' ? payPeriod.nextPayday.getDate() + ' de ' + MONTH_NAMES[payPeriod.nextPayday.getMonth()].toLowerCase() : MONTH_NAMES[payPeriod.nextPayday.getMonth()] + ' ' + payPeriod.nextPayday.getDate()) : '';
   const homeSpentTotal = payPeriod ? payPeriodSpent : homeMonthSpent;
   const homeBudget = payPeriod ? payPeriodBudget : ctx.totalExpenses;
   const homeSpentPct = homeBudget > 0 ? homeSpentTotal / homeBudget * 100 : 0;
@@ -4845,7 +5011,8 @@ function App() {
     const gainAmount = (inv.currentValue || 0) - (inv.amount || 0);
     const gainPct = inv.amount > 0 ? gainAmount / inv.amount * 100 : 0;
     const dateLabel = MONTH_NAMES[lastUpdatedDate.getMonth()] + ' ' + lastUpdatedDate.getDate() + ', ' + lastUpdatedDate.getFullYear();
-    const agoLabel = monthsSince <= 0 ? (s.language === 'es' ? 'Actualizado hoy' : 'Updated today') : monthsSince === 1 ? (s.language === 'es' ? 'Actualizado hace 1 mes' : 'Updated 1 month ago') : (s.language === 'es' ? 'Actualizado hace ' + monthsSince + ' meses' : 'Updated ' + monthsSince + ' months ago');
+    const daysSince = Math.round((new Date(ctx.today.getFullYear(), ctx.today.getMonth(), ctx.today.getDate()) - lastUpdatedDate) / 86400000);
+    const agoLabel = monthsSince <= 0 ? (daysSince <= 0 ? LX('Updated today', 'Actualizado hoy') : daysSince === 1 ? LX('Updated yesterday', 'Actualizado ayer') : LX('Updated ' + daysSince + ' days ago', 'Actualizado hace ' + daysSince + ' días')) : monthsSince === 1 ? (s.language === 'es' ? 'Actualizado hace 1 mes' : 'Updated 1 month ago') : (s.language === 'es' ? 'Actualizado hace ' + monthsSince + ' meses' : 'Updated ' + monthsSince + ' months ago');
     const linkedGoal = inv.goalId ? s.goals.find(g => g.id === inv.goalId) : null;
     const matDate = certMaturityDate(inv);
     return {
@@ -5122,14 +5289,14 @@ function App() {
     }, /*#__PURE__*/React.createElement("div", {
       style: css('flex:1;min-width:0;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;opacity:0.85;')
+      style: css('font-size:11.5px;font-weight:600;opacity:0.85;')
     }, s.language === 'es' ? 'Valor total' : 'Total value'), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:34px;font-weight:800;letter-spacing:-0.02em;margin:6px 0 8px;font-variant-numeric:tabular-nums;')
     }, fmt(investmentValueTotal)), /*#__PURE__*/React.createElement("div", {
       style: css('display:flex;align-items:center;gap:8px;flex-wrap:wrap;')
     }, /*#__PURE__*/React.createElement("span", {
       style: css('display:inline-flex;align-items:center;gap:4px;background:rgba(255,255,255,0.2);border-radius:999px;padding:4px 10px;font-size:12.5px;font-weight:700;')
-    }, totalGain >= 0 ? '▲' : '▼', ' ', fmt(Math.abs(totalGain)), ' (', Math.abs(totalGainPct).toFixed(1), '%)'))), s.investments.length > 0 && /*#__PURE__*/React.createElement("div", {
+    }, totalGain >= 0 ? '▲' : '▼', ' ', fmt(Math.abs(totalGain)), ' (', Math.abs(totalGainPct).toFixed(1), '%)'))), s.investments.length > 0 && investmentViews.some(inv => sparkHasShape(buildInvestmentSparkline(inv, ctx.today).actual)) && /*#__PURE__*/React.createElement("div", {
       style: css('flex:none;width:44%;min-width:0;')
     }, /*#__PURE__*/React.createElement(MultiSparkline, {
       series: investmentViews.map(inv => buildInvestmentSparkline(inv, ctx.today).actual),
@@ -5278,7 +5445,7 @@ function App() {
       return /*#__PURE__*/React.createElement("div", {
         style: css('margin-top:18px;background:#fff;border-radius:18px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,0.05);')
       }, /*#__PURE__*/React.createElement("div", {
-        style: css('font-size:12px;font-weight:700;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+        style: css('font-size:12px;font-weight:700;color:#86868b;margin-bottom:10px;')
       }, t('cdUpcoming')), certs.map(function (c) {
         return /*#__PURE__*/React.createElement("button", {
           key: c.id,
@@ -5299,7 +5466,7 @@ function App() {
     })(), sharedInvestsIn.length > 0 && /*#__PURE__*/React.createElement("div", {
       style: css('margin-top:18px;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:12px;font-weight:700;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+      style: css('font-size:12px;font-weight:700;color:#86868b;margin-bottom:10px;')
     }, s.language === 'es' ? 'Compartidas conmigo' : 'Shared with me'), /*#__PURE__*/React.createElement("div", {
       style: css('display:grid;grid-template-columns:repeat(2,1fr);gap:12px;')
     }, sharedInvestsIn.map(function (r) {
@@ -5357,7 +5524,7 @@ function App() {
       "aria-label": s.language === 'es' ? 'Cambiar tipo de cuenta' : 'Change account type',
       style: css('flex:none;background:rgba(255,255,255,0.2);color:#fff;border:none;font-size:10.5px;font-weight:700;padding:5px 10px;border-radius:999px;white-space:nowrap;cursor:pointer;')
     }, (selectedInvestment.isRetirement ? 'Roth IRA' : (s.language === 'es' ? 'Gravable' : 'Taxable')) + ' ✎')), /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;opacity:0.85;')
+      style: css('font-size:11.5px;font-weight:600;opacity:0.85;')
     }, s.language === 'es' ? 'Valor actual' : 'Current value'), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:34px;font-weight:800;letter-spacing:-0.02em;margin:4px 0 8px;font-variant-numeric:tabular-nums;')
     }, fmt(selectedInvestment.currentValue)), /*#__PURE__*/React.createElement("div", {
@@ -5826,7 +5993,96 @@ function App() {
   }
   return /*#__PURE__*/React.createElement("div", {
     style: css('min-height:100vh;background:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,system-ui,sans-serif;color:#1d1d1f;')
-  }, showPaycheckModal && (function () {
+  }, goalMove && (function () {
+    var gm = goalMove;
+    var goal = s.goals.find(function (g) { return g.id === gm.goalId; });
+    if (!goal) return null;
+    var close = function () { setGoalMove(null); };
+    var amt = parseFloat(gm.amount) || 0;
+    var maxMove = goalCurrentTotal(goal, s.investments);
+    var others = s.goals.filter(function (g) { return g.id !== goal.id; });
+    var sheet = function (children) {
+      return /*#__PURE__*/React.createElement('div', {
+        onClick: close,
+        className: 'pf-overlay-in',
+        style: css('position:fixed;inset:0;z-index:125;background:rgba(0,0,0,0.45);display:flex;align-items:flex-end;justify-content:center;')
+      }, /*#__PURE__*/React.createElement('div', {
+        onClick: function (e) { e.stopPropagation(); },
+        className: 'pf-modal-in',
+        style: Object.assign(css('background:#fff;border-radius:22px 22px 0 0;padding:22px 20px calc(24px + env(safe-area-inset-bottom));width:100%;max-width:480px;box-sizing:border-box;box-shadow:0 -10px 40px rgba(0,0,0,0.18);'), { paddingBottom: keyboardInset > 0 ? keyboardInset + 24 : undefined })
+      }, children));
+    };
+    var title = function (txt, sub) {
+      return [/*#__PURE__*/React.createElement('div', { key: 't', style: css('font-size:18px;font-weight:800;letter-spacing:-0.01em;margin-bottom:4px;') }, txt),
+        sub ? /*#__PURE__*/React.createElement('div', { key: 's', style: css('font-size:12.5px;color:#86868b;margin-bottom:16px;line-height:1.4;') }, sub) : null];
+    };
+    var option = function (key, label, sub, onClick, color) {
+      return /*#__PURE__*/React.createElement('button', {
+        key: key,
+        onClick: onClick,
+        style: css('display:block;width:100%;text-align:left;background:#f5f5f7;border:none;border-radius:13px;padding:12px 14px;margin-bottom:8px;cursor:pointer;')
+      }, /*#__PURE__*/React.createElement('div', { style: { fontSize: 14, fontWeight: 700, color: color || '#1d1d1f' } }, label),
+        sub ? /*#__PURE__*/React.createElement('div', { style: css('font-size:11.5px;color:#86868b;margin-top:2px;') }, sub) : null);
+    };
+    var cancelRow = /*#__PURE__*/React.createElement('div', { key: 'c', style: css('display:flex;justify-content:flex-end;margin-top:6px;') },
+      /*#__PURE__*/React.createElement('button', { onClick: close, style: css('background:none;border:none;color:#86868b;font-size:13.5px;font-weight:600;cursor:pointer;padding:6px 4px;') }, LX('Cancel', 'Cancelar')));
+
+    if (gm.picking) {
+      var editable = gm.mode === 'move';
+      var canMove = gm.toId != null && amt > 0 && amt <= maxMove + 0.005;
+      return sheet([].concat(
+        title(LX('Move to another goal', 'Mover a otra meta'),
+          editable ? LX('From ', 'Desde ') + goal.name + ' · ' + LX('available ', 'disponible ') + fmt(maxMove)
+                   : LX('Where did these ' + fmt(amt) + ' go?', '¿A qué meta pasaron estos ' + fmt(amt) + '?')),
+        editable ? [/*#__PURE__*/React.createElement('div', { key: 'a', style: { position: 'relative', marginBottom: 14 } },
+          /*#__PURE__*/React.createElement('span', { style: css('position:absolute;left:14px;top:50%;transform:translateY(-50%);font-size:19px;color:#86868b;pointer-events:none;') }, '$'),
+          /*#__PURE__*/React.createElement('input', {
+            type: 'number', inputMode: 'decimal', autoFocus: true, placeholder: '0',
+            value: gm.amount,
+            onChange: function (e) { var v = e.target.value; setGoalMove(function (p) { return Object.assign({}, p, { amount: v }); }); },
+            style: css('width:100%;padding:14px 14px 14px 30px;border:1px solid #d2d2d7;border-radius:13px;font-size:20px;font-weight:700;background:#fbfbfd;box-sizing:border-box;')
+          }))] : [],
+        [/*#__PURE__*/React.createElement('div', { key: 'l', style: css('font-size:12px;color:#86868b;font-weight:600;margin-bottom:8px;') }, LX('To', 'Hacia'))],
+        others.map(function (g) {
+          var on = gm.toId === g.id;
+          return /*#__PURE__*/React.createElement('button', {
+            key: 'g' + g.id,
+            onClick: function () { setGoalMove(function (p) { return Object.assign({}, p, { toId: g.id }); }); },
+            style: { display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left', cursor: 'pointer', marginBottom: 8, padding: '10px 12px', borderRadius: 13, background: on ? '#eef6ff' : '#f5f5f7', border: on ? '2px solid #0071e3' : '2px solid transparent' }
+          }, /*#__PURE__*/React.createElement('span', { style: { width: 28, height: 28, borderRadius: 8, background: g.color, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' } }, /*#__PURE__*/React.createElement(GoalIconGlyph, { icon: g.icon, size: 15 })),
+            /*#__PURE__*/React.createElement('span', { style: css('flex:1;min-width:0;font-size:14px;font-weight:600;color:#1d1d1f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;') }, g.name),
+            /*#__PURE__*/React.createElement('span', { style: css('font-size:12px;color:#86868b;flex:none;') }, fmt(goalCur(g))));
+        }),
+        [editable && amt > maxMove + 0.005 ? /*#__PURE__*/React.createElement('div', { key: 'w', style: css('font-size:12px;color:#ff3b30;margin:2px 0 8px;') }, LX('That goal only has ' + fmt(maxMove) + '.', 'Esa meta solo tiene ' + fmt(maxMove) + '.')) : null,
+        /*#__PURE__*/React.createElement('div', { key: 'b', style: css('display:flex;justify-content:flex-end;align-items:center;gap:14px;margin-top:10px;') },
+          /*#__PURE__*/React.createElement('button', { onClick: editable ? close : function () { setGoalMove(function (p) { return Object.assign({}, p, { picking: false }); }); }, style: css('background:none;border:none;color:#86868b;font-size:13.5px;font-weight:600;cursor:pointer;padding:6px 4px;') }, editable ? LX('Cancel', 'Cancelar') : LX('Back', 'Atrás')),
+          /*#__PURE__*/React.createElement('button', {
+            disabled: !canMove,
+            onClick: function () { if (!canMove) return; transferBetweenGoals(goal.id, gm.toId, amt); close(); },
+            style: css('background:' + (canMove ? '#0071e3' : '#c7c7cc') + ';color:#fff;border:none;border-radius:12px;padding:12px 18px;font-size:14px;font-weight:700;cursor:' + (canMove ? 'pointer' : 'default') + ';')
+          }, LX('Move ', 'Mover ') + (amt > 0 ? fmt(amt) : '')))]
+      ));
+    }
+    if (gm.mode === 'up') {
+      return sheet([].concat(
+        title(LX('Did you put ' + fmt(amt) + ' into ' + goal.name + '?', '¿Aportaste ' + fmt(amt) + ' a ' + goal.name + '?'),
+          LX('If you did, it counts toward this month for this goal.', 'Si lo aportaste, cuenta para la meta de este mes.')),
+        [option('dep', LX('Yes, I saved it this month', 'Sí, lo aporté este mes'), LX('Logged as a deposit for ', 'Se registra como aporte de ') + MONTH_NAMES[new Date().getMonth()], function () { depositToGoal(goal.id, amt); close(); }, '#0071e3'),
+         option('fix', LX('It was a correction', 'Era una corrección'), LX('Only the number changes, nothing is logged', 'Solo se ajusta el número, no se registra nada'), function () { silentAdjustGoal(goal.id, amt); close(); }),
+         cancelRow]
+      ));
+    }
+    // mode 'down'
+    return sheet([].concat(
+      title(LX('What happened to these ' + fmt(amt) + '?', '¿Qué pasó con estos ' + fmt(amt) + '?'),
+        LX('So your history and this month stay accurate.', 'Así tu historial y tu mes quedan bien.')),
+      [option('use', LX('I used it for the goal', 'Lo usé para la meta'), LX("Logged as a withdrawal. Doesn't touch your budget", 'Se registra como retiro. No toca tu presupuesto'), function () { registerWithdrawal(goal.id, amt, LX('Used for the goal', 'Usado para la meta')); close(); }),
+       others.length > 0 ? option('mv', LX('I moved it to another goal', 'Lo moví a otra meta'), LX('Choose which one', 'Elige a cuál'), function () { setGoalMove(function (p) { return Object.assign({}, p, { picking: true }); }); }) : null,
+       option('exp', LX('It was an unexpected expense', 'Fue un gasto inesperado'), LX("Also logged in this month's Expenses", 'También se registra en Gastos de este mes'), function () { withdrawAsExpense(goal.id, amt); close(); }),
+       option('fix', LX('It was a correction', 'Era una corrección'), LX('Only the number changes, nothing is logged', 'Solo se ajusta el número, no se registra nada'), function () { silentAdjustGoal(goal.id, -amt); close(); }),
+       cancelRow]
+    ));
+  })(), showPaycheckModal && (function () {
     var es = s.language === 'es';
     var closeIt = function () { setShowPaycheckModal(false); };
     var isPay = depositType === 'paycheck';
@@ -5969,7 +6225,7 @@ function App() {
     }, shareError), existing.length > 0 && /*#__PURE__*/React.createElement('div', {
       style: css('margin-top:14px;')
     }, /*#__PURE__*/React.createElement('div', {
-      style: css('font-size:11px;color:#86868b;font-weight:700;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:6px;')
+      style: css('font-size:11px;color:#86868b;font-weight:700;margin-bottom:6px;')
     }, es ? 'Compartido con' : 'Shared with'), existing.map(function (r) {
       return /*#__PURE__*/React.createElement('div', {
         key: r.id,
@@ -6107,7 +6363,7 @@ function App() {
       style: css('font-size:12px;color:#86868b;')
     }, (es ? 'Compartida por ' : 'Shared by ') + (row.owner_name || 'alguien') + (row.permission === 'view' ? (es ? ' · solo ver' : ' · view only') : '')))), /*#__PURE__*/React.createElement("div", {
       style: css('display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;')
-    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", { style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;') }, es ? 'Actual' : 'Current'), /*#__PURE__*/React.createElement("div", { style: css('font-size:24px;font-weight:800;letter-spacing:-0.01em;') }, fmt(cur))), /*#__PURE__*/React.createElement("div", { style: css('text-align:right;') }, /*#__PURE__*/React.createElement("div", { style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;') }, es ? 'Meta' : 'Target'), /*#__PURE__*/React.createElement("div", { style: css('font-size:16px;font-weight:700;color:#86868b;') }, fmt(tgt)))), /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", { style: css('font-size:10.5px;color:#86868b;font-weight:600;') }, es ? 'Actual' : 'Current'), /*#__PURE__*/React.createElement("div", { style: css('font-size:24px;font-weight:800;letter-spacing:-0.01em;') }, fmt(cur))), /*#__PURE__*/React.createElement("div", { style: css('text-align:right;') }, /*#__PURE__*/React.createElement("div", { style: css('font-size:10.5px;color:#86868b;font-weight:600;') }, es ? 'Meta' : 'Target'), /*#__PURE__*/React.createElement("div", { style: css('font-size:16px;font-weight:700;color:#86868b;') }, fmt(tgt)))), /*#__PURE__*/React.createElement("div", {
       style: css('height:9px;border-radius:5px;background:#f0f0f2;overflow:hidden;')
     }, /*#__PURE__*/React.createElement("div", { style: { height: '100%', borderRadius: 5, background: color, width: pct + '%' } })), /*#__PURE__*/React.createElement("div", {
       style: { fontSize: 12, color: '#86868b', marginTop: 6 }
@@ -6351,7 +6607,7 @@ function App() {
     return React.createElement('div', { onClick: close, className: 'pf-overlay-in', style: css('position:fixed;inset:0;z-index:120;background:rgba(0,0,0,0.45);display:flex;align-items:flex-end;justify-content:center;padding:0;') },
       React.createElement('div', { onClick: function (e) { e.stopPropagation(); }, className: 'pf-modal-in', style: Object.assign(css('background:#fff;border-radius:22px 22px 0 0;padding:22px 20px calc(24px + env(safe-area-inset-bottom));max-width:480px;width:100%;box-sizing:border-box;box-shadow:0 -10px 40px rgba(0,0,0,0.18);'), { paddingBottom: keyboardInset > 0 ? keyboardInset + 24 : undefined, transition: 'padding-bottom 0.18s ease-out' }) },
         head, warn, amountField, availLine, reasonField, actions));
-  })(), quickAddGoalId && (function () { var qa = s.goals.find(function (g) { return g.id === quickAddGoalId; }); if (!qa) return null; var qaMonthly = buildGoalView(qa, false).monthlyBoosted; var qaThisLabel = MONTH_NAMES[new Date().getMonth()] + ' ' + new Date().getFullYear(); var qaAssigned = s.goals.reduce(function (a, g) { return a + (g.savingsLog || []).filter(function (e) { return e.label === qaThisLabel; }).reduce(function (x, e) { return x + (e.amount || 0); }, 0); }, 0); var qaPool = Math.max(ctx.boostedAvailable - qaAssigned - sharedPlanTotal, 0); var qaTyped = parseFloat(depositAmount) || 0; var qaAfter = qaPool - qaTyped; return React.createElement('div', { onClick: function () { setQuickAddGoalId(null); }, className: 'pf-overlay-in', style: css('position:fixed;inset:0;z-index:120;background:rgba(0,0,0,0.45);display:flex;align-items:flex-end;justify-content:center;padding:0;') }, React.createElement('div', { onClick: function (e) { e.stopPropagation(); }, className: 'pf-modal-in', style: Object.assign(css('background:#fff;border-radius:22px 22px 0 0;padding:22px 20px calc(24px + env(safe-area-inset-bottom));max-width:480px;width:100%;box-sizing:border-box;box-shadow:0 -10px 40px rgba(0,0,0,0.18);'), { paddingBottom: keyboardInset > 0 ? keyboardInset + 24 : undefined, transition: 'padding-bottom 0.18s ease-out' }) }, React.createElement('div', { style: css('display:flex;align-items:center;gap:12px;margin-bottom:16px;') }, React.createElement('div', { style: { width: 40, height: 40, borderRadius: 11, background: qa.color, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' } }, React.createElement(GoalIconGlyph, { icon: qa.icon, size: 20 })), React.createElement('div', null, React.createElement('div', { style: css('font-size:16px;font-weight:700;') }, s.language === 'es' ? 'Asignar ahorro' : 'Assign savings'), React.createElement('div', { style: css('font-size:12.5px;color:#86868b;') }, qa.name))), React.createElement('div', { style: { position: 'relative', marginBottom: 12 } }, React.createElement('span', { style: css('position:absolute;left:12px;top:50%;transform:translateY(-50%);font-size:17px;color:#86868b;pointer-events:none;') }, '$'), React.createElement('input', { type: 'number', inputMode: 'decimal', autoFocus: true, placeholder: '0', value: depositAmount, onChange: function (e) { setDepositAmount(e.target.value); }, onKeyDown: function (e) { if (e.key === 'Enter') { registerDeposit(quickAddGoalId); setQuickAddGoalId(null); } }, style: css('width:100%;padding:13px 12px 13px 26px;border:1px solid #d2d2d7;border-radius:12px;font-size:18px;font-weight:700;background:#fbfbfd;') })), qaMonthly > 0 && React.createElement('div', { style: { display: 'flex', gap: 8, marginBottom: 16 } }, React.createElement('button', { onClick: function () { setDepositAmount(String(Math.round(qaMonthly))); }, style: css('flex:1;background:#f5f5f7;border:none;border-radius:10px;padding:9px;font-size:12.5px;font-weight:600;color:#1d1d1f;cursor:pointer;') }, (s.language === 'es' ? 'Este mes: ' : 'This month: ') + fmt(qaMonthly)), React.createElement('button', { onClick: function () { setDepositAmount(String(Math.round(qaMonthly / 2))); }, style: css('flex:none;background:#f5f5f7;border:none;border-radius:10px;padding:9px 12px;font-size:12.5px;font-weight:600;color:#1d1d1f;cursor:pointer;') }, s.language === 'es' ? 'Mitad' : 'Half')), React.createElement('div', { style: css('background:#f5f5f7;border-radius:12px;padding:11px 12px;margin-bottom:16px;') }, React.createElement('div', { style: css('display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#6e6e73;') }, React.createElement('span', null, s.language === 'es' ? 'Disponible para repartir' : 'Available to assign'), React.createElement('b', { style: { color: '#1d1d1f' } }, fmt(qaPool))), qaTyped > 0 && React.createElement('div', { style: { fontSize: 12, marginTop: 5, color: qaAfter < 0 ? '#ff3b30' : '#86868b' } }, (s.language === 'es' ? 'Te queda ' : "You'll have ") + fmt(qaAfter) + (s.language === 'es' ? ' para otras metas y gastos' : ' left for other goals and expenses'))), React.createElement('div', { style: { display: 'flex', gap: 10 } }, React.createElement('button', { onClick: function () { setQuickAddGoalId(null); setDepositAmount(''); }, style: css('flex:1;background:#f5f5f7;color:#1d1d1f;border:none;border-radius:12px;padding:12px;font-size:14px;font-weight:600;cursor:pointer;') }, s.language === 'es' ? 'Cancelar' : 'Cancel'), React.createElement('button', { onClick: function () { registerDeposit(quickAddGoalId); setQuickAddGoalId(null); }, style: css('flex:1;background:#0071e3;color:#fff;border:none;border-radius:12px;padding:12px;font-size:14px;font-weight:600;cursor:pointer;') }, s.language === 'es' ? 'Asignar' : 'Assign')))); })(), !s.hasSeenWelcome && React.createElement('div', { style: css('position:fixed;inset:0;z-index:100;background:#fff;display:flex;flex-direction:column;overflow-y:auto;padding:calc(env(safe-area-inset-top) + 20px) 24px calc(env(safe-area-inset-bottom) + 28px);') }, React.createElement('div', { style: css('width:100%;max-width:420px;margin:0 auto;flex:1;display:flex;flex-direction:column;') }, React.createElement('div', { style: css('display:flex;justify-content:flex-end;margin-bottom:2px;') }, React.createElement('button', { onClick: function(){ setLanguage(s.language==='es'?'en':'es'); }, style: css('background:none;border:none;color:#86868b;font-size:12.5px;font-weight:700;cursor:pointer;padding:4px;') }, s.language==='es'?'EN':'ES')), (welcomeStep < 3) && React.createElement('div', { style: css('margin-bottom:8px;') }, React.createElement('div', { style: css('text-align:center;font-size:12px;color:#86868b;font-weight:600;margin-bottom:8px;') }, welcomeStep===0 ? (s.language==='es'?'Paso 1':'Step 1') : welcomeStep===1 ? (s.language==='es'?'Paso 2 de 3':'Step 2 of 3') : (s.language==='es'?'Paso 3 de 3':'Step 3 of 3')), React.createElement('div', { style: css('display:flex;gap:8px;') }, [0,1,2].map(function(idx){ return React.createElement('div', { key: idx, style: { flex:1, height:4, borderRadius:2, background: idx<=welcomeStep ? '#1d1d1f' : '#e5e5ea' } }); }))), welcomeStep===0 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, t('profileQTitle')), ['allowance','salary','freelance'].map(function(pp){ return React.createElement('button', { key:pp, onClick: function(){ setIncomeProfile(pp); }, style: { display:'block', width:'100%', textAlign:'left', padding:'14px 16px', borderRadius:12, border: s.incomeProfile===pp ? '2px solid #2f6bff' : '1px solid #d2d2d7', background: s.incomeProfile===pp ? '#eef4ff' : '#fff', fontSize:14, fontWeight:500, color:'#1d1d1f', cursor:'pointer', marginBottom:10 } }, pp==='allowance'?t('profileAllowance'):pp==='salary'?t('profileSalary'):t('profileFreelance')); }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(1), sbClient && React.createElement('button', { onClick: function(){ setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : welcomeStep===1 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, t('howOldQ')), React.createElement('input', { type:'number', inputMode:'numeric', autoFocus:true, placeholder: t('yourAge'), value: s.studentAge || '', onChange: function(e){ setStudentAge(parseInt(e.target.value,10)||null); }, style: css('width:100%;padding:14px 16px;border:1px solid #d2d2d7;border-radius:12px;font-size:15px;background:#fff;margin-bottom:16px;') }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(2), sbClient && React.createElement('button', { onClick: function(){ setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : welcomeStep===2 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, s.language==='es'?'¿Inviertes?':'Do you invest?'), [ { k:true, label: s.language==='es'?'Sí, mis padres y yo invertimos juntos':'Yes, my parents and I invest together' }, { k:'own', label: s.language==='es'?'Sí, tengo mi propia cuenta':'Yes, I have my own account' }, { k:false, label: t('investNo') } ].map(function(opt,ix){ return React.createElement('button', { key:ix, onClick: function(){ setInvestsWithParents(opt.k); }, style: { display:'block', width:'100%', textAlign:'left', padding:'14px 16px', borderRadius:12, border: s.investsWithParents===opt.k ? '2px solid #2f6bff' : '1px solid #d2d2d7', background: s.investsWithParents===opt.k ? '#eef4ff' : '#fff', fontSize:14, fontWeight:500, color:'#1d1d1f', cursor:'pointer', marginBottom:10 } }, opt.label); }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(3), sbClient && React.createElement('button', { onClick: function(){ setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'8vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;line-height:1.15;margin-bottom:26px;') }, s.language==='es'?'¡Últimos pasos! Es hora de configurar tu cuenta':"Last steps! It's time to set up your account"), [ { tt: s.language==='es'?'Ingreso':'Income', dd: s.language==='es'?'Dinos cuánto y cada cuánto te pagan.':'Tell us how much and how often you get paid.', tb:'inicio' }, { tt: s.language==='es'?'Plan de gastos':'Expenses Budget Plan', dd: s.language==='es'?'Define tu plan de gasto del mes.':'Set your spending plan for the month.', tb:'budgetPlan' }, { tt: s.language==='es'?'Metas':'Goals', dd: s.language==='es'?'Agrega metas que quieras lograr.':'Add goals you want to achieve.', tb:'metas' } ].map(function(card,ci){ return React.createElement('button', { key:ci, onClick: function(){ dismissWelcome(); setTab(card.tb); }, style: css('display:block;width:100%;text-align:left;background:#fff;border:1px solid #e5e5ea;border-radius:14px;padding:16px;margin-bottom:12px;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,0.05);') }, React.createElement('div', { style: css('font-size:15px;font-weight:700;color:#1d1d1f;margin-bottom:3px;') }, card.tt), React.createElement('div', { style: css('font-size:12.5px;color:#86868b;') }, card.dd)); }), React.createElement('button', { onClick: function(){ dismissWelcome(); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#2f6bff;font-size:14px;font-weight:700;cursor:pointer;margin-top:8px;padding:0;') }, s.language==='es'?'Hacerlo después':'Do it later') ))), /*#__PURE__*/React.createElement("div", {
+  })(), quickAddGoalId && (function () { var qa = s.goals.find(function (g) { return g.id === quickAddGoalId; }); if (!qa) return null; var qaMonthly = buildGoalView(qa, false).monthlyBoosted; var qaThisLabel = MONTH_NAMES[new Date().getMonth()] + ' ' + new Date().getFullYear(); var qaAssigned = s.goals.reduce(function (a, g) { return a + (g.savingsLog || []).filter(function (e) { return e.label === qaThisLabel; }).reduce(function (x, e) { return x + (e.amount || 0); }, 0); }, 0); var qaPool = Math.max(ctx.boostedAvailable - qaAssigned - sharedPlanTotal, 0); var qaTyped = parseFloat(depositAmount) || 0; var qaAfter = qaPool - qaTyped; return React.createElement('div', { onClick: function () { setQuickAddGoalId(null); }, className: 'pf-overlay-in', style: css('position:fixed;inset:0;z-index:120;background:rgba(0,0,0,0.45);display:flex;align-items:flex-end;justify-content:center;padding:0;') }, React.createElement('div', { onClick: function (e) { e.stopPropagation(); }, className: 'pf-modal-in', style: Object.assign(css('background:#fff;border-radius:22px 22px 0 0;padding:22px 20px calc(24px + env(safe-area-inset-bottom));max-width:480px;width:100%;box-sizing:border-box;box-shadow:0 -10px 40px rgba(0,0,0,0.18);'), { paddingBottom: keyboardInset > 0 ? keyboardInset + 24 : undefined, transition: 'padding-bottom 0.18s ease-out' }) }, React.createElement('div', { style: css('display:flex;align-items:center;gap:12px;margin-bottom:16px;') }, React.createElement('div', { style: { width: 40, height: 40, borderRadius: 11, background: qa.color, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' } }, React.createElement(GoalIconGlyph, { icon: qa.icon, size: 20 })), React.createElement('div', null, React.createElement('div', { style: css('font-size:16px;font-weight:700;') }, s.language === 'es' ? 'Asignar ahorro' : 'Assign savings'), React.createElement('div', { style: css('font-size:12.5px;color:#86868b;') }, qa.name))), React.createElement('div', { style: { position: 'relative', marginBottom: 12 } }, React.createElement('span', { style: css('position:absolute;left:12px;top:50%;transform:translateY(-50%);font-size:17px;color:#86868b;pointer-events:none;') }, '$'), React.createElement('input', { type: 'number', inputMode: 'decimal', autoFocus: true, placeholder: '0', value: depositAmount, onChange: function (e) { setDepositAmount(e.target.value); }, onKeyDown: function (e) { if (e.key === 'Enter') { registerDeposit(quickAddGoalId); setQuickAddGoalId(null); } }, style: css('width:100%;padding:13px 12px 13px 26px;border:1px solid #d2d2d7;border-radius:12px;font-size:18px;font-weight:700;background:#fbfbfd;') })), qaMonthly > 0 && React.createElement('div', { style: { display: 'flex', gap: 8, marginBottom: 16 } }, React.createElement('button', { onClick: function () { setDepositAmount(String(Math.round(qaMonthly))); }, style: css('flex:1;background:#f5f5f7;border:none;border-radius:10px;padding:9px;font-size:12.5px;font-weight:600;color:#1d1d1f;cursor:pointer;') }, (s.language === 'es' ? 'Este mes: ' : 'This month: ') + fmt(qaMonthly)), React.createElement('button', { onClick: function () { setDepositAmount(String(Math.round(qaMonthly / 2))); }, style: css('flex:none;background:#f5f5f7;border:none;border-radius:10px;padding:9px 12px;font-size:12.5px;font-weight:600;color:#1d1d1f;cursor:pointer;') }, s.language === 'es' ? 'Mitad' : 'Half')), React.createElement('div', { style: css('background:#f5f5f7;border-radius:12px;padding:11px 12px;margin-bottom:16px;') }, React.createElement('div', { style: css('display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#6e6e73;') }, React.createElement('span', null, s.language === 'es' ? 'Disponible para repartir' : 'Available to assign'), React.createElement('b', { style: { color: '#1d1d1f' } }, fmt(qaPool))), qaTyped > 0 && React.createElement('div', { style: { fontSize: 12, marginTop: 5, color: qaAfter < 0 ? '#ff3b30' : '#86868b' } }, (s.language === 'es' ? 'Te queda ' : "You'll have ") + fmt(qaAfter) + (s.language === 'es' ? ' para otras metas y gastos' : ' left for other goals and expenses'))), React.createElement('div', { style: { display: 'flex', gap: 10 } }, React.createElement('button', { onClick: function () { setQuickAddGoalId(null); setDepositAmount(''); }, style: css('flex:1;background:#f5f5f7;color:#1d1d1f;border:none;border-radius:12px;padding:12px;font-size:14px;font-weight:600;cursor:pointer;') }, s.language === 'es' ? 'Cancelar' : 'Cancel'), React.createElement('button', { onClick: function () { registerDeposit(quickAddGoalId); setQuickAddGoalId(null); }, style: css('flex:1;background:#0071e3;color:#fff;border:none;border-radius:12px;padding:12px;font-size:14px;font-weight:600;cursor:pointer;') }, s.language === 'es' ? 'Asignar' : 'Assign')))); })(), !s.hasSeenWelcome && React.createElement('div', { style: css('position:fixed;inset:0;z-index:100;background:#fff;display:flex;flex-direction:column;overflow-y:auto;padding:calc(env(safe-area-inset-top) + 20px) 24px calc(env(safe-area-inset-bottom) + 28px);') }, React.createElement('div', { style: css('width:100%;max-width:420px;margin:0 auto;flex:1;display:flex;flex-direction:column;') }, React.createElement('div', { style: css('display:flex;justify-content:flex-end;margin-bottom:2px;') }, React.createElement('button', { onClick: function(){ setLanguage(s.language==='es'?'en':'es'); }, style: css('background:none;border:none;color:#86868b;font-size:12.5px;font-weight:700;cursor:pointer;padding:4px;') }, s.language==='es'?'EN':'ES')), (welcomeStep < 3) && React.createElement('div', { style: css('margin-bottom:8px;') }, React.createElement('div', { style: css('text-align:center;font-size:12px;color:#86868b;font-weight:600;margin-bottom:8px;') }, welcomeStep===0 ? (s.language==='es'?'Paso 1 de 3':'Step 1 of 3') : welcomeStep===1 ? (s.language==='es'?'Paso 2 de 3':'Step 2 of 3') : (s.language==='es'?'Paso 3 de 3':'Step 3 of 3')), React.createElement('div', { style: css('display:flex;gap:8px;') }, [0,1,2].map(function(idx){ return React.createElement('div', { key: idx, style: { flex:1, height:4, borderRadius:2, background: idx<=welcomeStep ? '#1d1d1f' : '#e5e5ea' } }); }))), welcomeStep===0 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, t('profileQTitle')), ['allowance','salary','freelance'].map(function(pp){ return React.createElement('button', { key:pp, onClick: function(){ setIncomeProfile(pp); }, style: { display:'block', width:'100%', textAlign:'left', padding:'14px 16px', borderRadius:12, border: s.incomeProfile===pp ? '2px solid #2f6bff' : '1px solid #d2d2d7', background: s.incomeProfile===pp ? '#eef4ff' : '#fff', fontSize:14, fontWeight:500, color:'#1d1d1f', cursor:'pointer', marginBottom:10 } }, pp==='allowance'?t('profileAllowance'):pp==='salary'?t('profileSalary'):t('profileFreelance')); }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(1), sbClient && React.createElement('button', { onClick: function(){ setAuthMode('login'); setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : welcomeStep===1 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, t('howOldQ')), React.createElement('input', { type:'number', inputMode:'numeric', autoFocus:true, placeholder: t('yourAge'), value: s.studentAge || '', onChange: function(e){ setStudentAge(parseInt(e.target.value,10)||null); }, style: css('width:100%;padding:14px 16px;border:1px solid #d2d2d7;border-radius:12px;font-size:15px;background:#fff;margin-bottom:16px;') }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(2), sbClient && React.createElement('button', { onClick: function(){ setAuthMode('login'); setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : welcomeStep===2 ? React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'7vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;margin-bottom:26px;') }, s.language==='es'?'Empecemos':"Let's get started"), React.createElement('div', { style: css('font-size:14px;color:#1d1d1f;font-weight:500;margin-bottom:14px;') }, s.language==='es'?'¿Inviertes?':'Do you invest?'), [ { k:true, label: s.language==='es'?'Sí, mis padres y yo invertimos juntos':'Yes, my parents and I invest together' }, { k:'own', label: s.language==='es'?'Sí, tengo mi propia cuenta':'Yes, I have my own account' }, { k:false, label: t('investNo') } ].filter(function(opt){ return opt.k !== true || s.incomeProfile === 'allowance' || (s.studentAge != null && s.studentAge < 21); }).map(function(opt,ix){ return React.createElement('button', { key:ix, onClick: function(){ setInvestsWithParents(opt.k); }, style: { display:'block', width:'100%', textAlign:'left', padding:'14px 16px', borderRadius:12, border: s.investsWithParents===opt.k ? '2px solid #2f6bff' : '1px solid #d2d2d7', background: s.investsWithParents===opt.k ? '#eef4ff' : '#fff', fontSize:14, fontWeight:500, color:'#1d1d1f', cursor:'pointer', marginBottom:10 } }, opt.label); }), (function(next){ return React.createElement('button', { onClick: function(){ setWelcomeStep(next); }, style: css('width:100%;padding:14px;background:#2f6bff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;') }, t('continueLabel')); })(3), sbClient && React.createElement('button', { onClick: function(){ setAuthMode('login'); setShowLoginFromWelcome(true); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#6e6e73;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;padding:0;') }, s.language==='es'?'¿Ya tienes cuenta?':'Already have an account?') ) : React.createElement(React.Fragment, null, React.createElement('div', { style: { height:'8vh' } }), React.createElement('div', { style: css('font-size:30px;font-weight:800;letter-spacing:-0.02em;color:#111;line-height:1.15;margin-bottom:26px;') }, s.language==='es'?'¡Últimos pasos! Es hora de configurar tu cuenta':"Last steps! It's time to set up your account"), [ { tt: s.language==='es'?'Ingreso':'Income', dd: s.language==='es'?'Dinos cuánto y cada cuánto te pagan.':'Tell us how much and how often you get paid.', tb:'incomeHistory' }, { tt: s.language==='es'?'Plan de gastos':'Expenses Budget Plan', dd: s.language==='es'?'Define tu plan de gasto del mes.':'Set your spending plan for the month.', tb:'budgetPlan' }, { tt: s.language==='es'?'Metas':'Goals', dd: s.language==='es'?'Agrega metas que quieras lograr.':'Add goals you want to achieve.', tb:'metas' } ].map(function(card,ci){ return React.createElement('button', { key:ci, onClick: function(){ setAuthMode('signup'); dismissWelcome(); setTab(card.tb); if (card.tb === 'incomeHistory') setEditingIncome(true); }, style: css('display:block;width:100%;text-align:left;background:#fff;border:1px solid #e5e5ea;border-radius:14px;padding:16px;margin-bottom:12px;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,0.05);') }, React.createElement('div', { style: css('font-size:15px;font-weight:700;color:#1d1d1f;margin-bottom:3px;') }, card.tt), React.createElement('div', { style: css('font-size:12.5px;color:#86868b;') }, card.dd)); }), React.createElement('button', { onClick: function(){ setAuthMode('signup'); dismissWelcome(); }, style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#2f6bff;font-size:14px;font-weight:700;cursor:pointer;margin-top:8px;padding:0;') }, s.language==='es'?'Hacerlo después':'Do it later') ))), /*#__PURE__*/React.createElement("div", {
     style: css('padding-bottom:' + (isDesktop ? '20' : '96') + 'px;display:flex;')
   }, isDesktop && /*#__PURE__*/React.createElement("div", {
     style: {
@@ -6485,8 +6741,8 @@ function App() {
   }, /*#__PURE__*/React.createElement("circle", { cx: "12", cy: "12", r: "3" }), /*#__PURE__*/React.createElement("path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" }))), /*#__PURE__*/React.createElement("div", {
     style: css('background:rgba(255,255,255,0.14);border-radius:20px;padding:18px 18px 20px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:12px;font-weight:600;opacity:0.85;text-transform:uppercase;letter-spacing:0.03em;')
-  }, payPeriod ? t('spentThisPeriod') : t('spentSoFar')), /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:12px;font-weight:600;opacity:0.85;')
+  }, cap(payPeriod ? t('spentThisPeriod') : t('spentSoFar'))), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 32,
       fontWeight: 800,
@@ -6564,11 +6820,11 @@ function App() {
     style: css('background:rgba(255,255,255,0.2);color:#fff;border:none;padding:10px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;')
   }, s.language === 'es' ? 'Solo ahorrarlo' : 'Just save it all'))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     style: css('font-size:12px;opacity:0.9;margin-bottom:10px;')
-  }, "Split it however you like — spending, one goal, or several."), /*#__PURE__*/React.createElement("div", {
+  }, LX("Split it however you like — spending, one goal, or several.", "Repártelo como quieras: gastos, una meta o varias.")), /*#__PURE__*/React.createElement("div", {
     style: css('background:rgba(255,255,255,0.15);border-radius:12px;padding:10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;')
   }, /*#__PURE__*/React.createElement("span", {
     style: css('font-size:13px;')
-  }, "Add to spending"), /*#__PURE__*/React.createElement("input", {
+  }, LX("Add to spending", "Sumar a gastos")), /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "decimal",
     placeholder: "0",
     value: leftoverSplits.spending || '',
@@ -6596,7 +6852,7 @@ function App() {
     const remaining = s.pendingLeftover.amount - allocated;
     return /*#__PURE__*/React.createElement("div", {
       style: css('font-size:12px;opacity:0.9;margin-bottom:10px;')
-    }, fmt(Math.max(remaining, 0)), " left to assign", remaining < 0 ? " — that's more than you have" : '');
+    }, fmt(Math.max(remaining, 0)), LX(" left to assign", " por asignar"), remaining < 0 ? LX(" — that's more than you have", ": es más de lo que tienes") : '');
   })(), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:8px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -6611,10 +6867,10 @@ function App() {
       setLeftoverSplits({});
     },
     style: css('flex:1;background:#fff;color:#0071e3;border:none;padding:10px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer;')
-  }, "Confirm"), /*#__PURE__*/React.createElement("button", {
+  }, LX("Confirm", "Confirmar")), /*#__PURE__*/React.createElement("button", {
     onClick: () => setAllocatingLeftover(false),
     style: css('background:rgba(255,255,255,0.2);color:#fff;border:none;padding:10px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;')
-  }, "Cancel")))), /*#__PURE__*/React.createElement("div", {
+  }, LX("Cancel", "Cancelar"))))), /*#__PURE__*/React.createElement("div", {
     style: css('display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:22px;')
   }, /*#__PURE__*/React.createElement("div", {
     onClick: () => { setDepositType('paycheck'); setPaycheckAmount(String(s.income || '')); setShowPaycheckModal(true); },
@@ -6622,7 +6878,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;align-items:center;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;')
   }, s.incomeProfile === 'allowance' ? t('allowanceLabel') : s.incomeProfile === 'freelance' ? t('fixedContractsLabel') : s.payFrequency === 'biweekly' || s.payFrequency === 'semimonthly' ? t('incomePerPaycheck') : t('monthlyIncome')), /*#__PURE__*/React.createElement("button", {
     onClick: e => {
       e.stopPropagation();
@@ -6634,7 +6890,7 @@ function App() {
   }, fmt(s.income))), /*#__PURE__*/React.createElement("div", {
     style: css('background:transparent;border-radius:14px;padding:14px 2px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;')
   }, t('availableMonth'), /*#__PURE__*/React.createElement(InfoTip, {
     text: s.language === 'es' ? 'Tu ingreso menos tus gastos presupuestados de este mes.' : "Your income minus your budgeted expenses this month."
   })), /*#__PURE__*/React.createElement("div", {
@@ -6642,20 +6898,20 @@ function App() {
   }, fmt(Math.max(ctx.boostedAvailable, 0)))), /*#__PURE__*/React.createElement("div", {
     style: css('background:transparent;border-radius:14px;padding:14px 2px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;')
   }, t('totalSaved')), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:17px;font-weight:700;color:#1d1d1f;margin-top:3px;')
   }, fmt(totalCurrent)), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:9.5px;color:#86868b;margin-top:2px;')
-  }, overallPct.toFixed(0), "% of goal")), /*#__PURE__*/React.createElement("div", {
+  }, overallPct.toFixed(0), LX("% of goal", "% de la meta"))), /*#__PURE__*/React.createElement("div", {
     style: css('background:transparent;border-radius:14px;padding:14px 2px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;')
   }, t('totalInvested')), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:17px;font-weight:700;color:#1d1d1f;margin-top:3px;')
-  }, fmt(investmentTotal)), /*#__PURE__*/React.createElement("div", {
+  }, fmt(investmentValueTotal)), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:9.5px;color:#86868b;margin-top:2px;')
-  }, s.investments.length, " ", s.investments.length === 1 ? 'investment' : 'investments'))), donutLegend.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }, s.investments.length, " ", s.investments.length === 1 ? LX('investment', 'inversión') : LX('investments', 'inversiones'), investmentValueTotal !== investmentTotal ? /*#__PURE__*/React.createElement("span", { style: { color: investmentValueTotal >= investmentTotal ? '#34c759' : '#ff3b30', fontWeight: 600 } }, ' · ' + (investmentValueTotal >= investmentTotal ? '+' : '−') + fmt(Math.abs(investmentValueTotal - investmentTotal))) : null))), donutLegend.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border:1px solid #eef0f2;border-radius:16px;padding:16px;margin-bottom:22px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;')
   }, /*#__PURE__*/React.createElement("canvas", {
     ref: donutCanvasRef,
@@ -6665,8 +6921,8 @@ function App() {
   }), /*#__PURE__*/React.createElement("div", {
     style: css('flex:1;min-width:160px;display:flex;flex-direction:column;gap:6px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:11px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:2px;')
-  }, "How your income is split"), donutLegend.map((c, i) => /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:11px;color:#86868b;font-weight:600;margin-bottom:2px;')
+  }, LX("How your income is split", "Cómo se reparte tu ingreso")), donutLegend.map((c, i) => /*#__PURE__*/React.createElement("div", {
     key: i,
     style: css('display:flex;align-items:center;gap:8px;font-size:12.5px;color:#1d1d1f;')
   }, /*#__PURE__*/React.createElement("span", {
@@ -6679,8 +6935,17 @@ function App() {
       flex: 'none'
     }
   }), /*#__PURE__*/React.createElement("span", null, c.label))))), /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:10px;')
-  }, "Your goals"), s.goals.map(g => {
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
+  }, LX("Your goals", "Tus metas")), s.goals.length === 0 && sharedGoalsIn.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: css('background:#fff;border:1.5px dashed #d2d2d7;border-radius:18px;padding:22px 18px;text-align:center;')
+  }, /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:15px;font-weight:700;color:#1d1d1f;margin-bottom:4px;')
+  }, LX("You don't have goals yet", "Todavía no tienes metas")), /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:13px;color:#86868b;margin-bottom:14px;line-height:1.4;')
+  }, LX("Add what you're saving for and the app splits your savings for you.", "Agrega para qué estás ahorrando y la app reparte tu ahorro por ti.")), /*#__PURE__*/React.createElement("button", {
+    onClick: () => { addGoal(); dismissTabIntro('metas'); setShowGoalDetail(true); setTab('metas'); },
+    style: css('background:#0071e3;color:#fff;border:none;border-radius:999px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;')
+  }, LX("+ Create your first goal", "+ Crea tu primera meta"))), s.goals.map(g => {
     const v = buildGoalView(g, false);
     const goalMonthEntries = (g.savingsLog || []).filter(entry => {
       const p = parseMonthYearLabel(entry.label);
@@ -6702,47 +6967,35 @@ function App() {
         setTab('metas');
       },
       style: css('background:#fff;border:1px solid #eef0f2;border-radius:18px;padding:18px 18px 16px;margin-bottom:12px;cursor:pointer;')
-    }, /*#__PURE__*/React.createElement("div", { style: css('display:flex;align-items:center;gap:14px;') }, /*#__PURE__*/React.createElement("div", { style: css('flex:1;min-width:0;') }, /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement("div", {
       style: css('display:flex;align-items:center;gap:12px;margin-bottom:12px;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        width: 44,
-        height: 44,
-        borderRadius: 12,
-        background: g.color,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        flex: 'none'
-      }
+      style: { width: 44, height: 44, borderRadius: 12, background: g.color, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }
     }, /*#__PURE__*/React.createElement(GoalIconGlyph, {
       icon: g.icon,
       size: 22
     })), /*#__PURE__*/React.createElement("div", {
       style: css('flex:1;min-width:0;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:15.5px;font-weight:600;')
+      style: css('font-size:15.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;')
     }, g.name), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:12.5px;color:#86868b;')
-    }, fmt(goalCur(g)), " of ", fmt(g.target))), /*#__PURE__*/React.createElement("div", {
-      style: {
-        fontSize: v.isCompleted ? 13 : 19,
-        fontWeight: 700,
-        color: g.color,
-        flex: 'none'
-      }
+    }, fmt(goalCur(g)), LX(" of ", " de "), fmt(g.target))), /*#__PURE__*/React.createElement("div", {
+      style: { fontSize: v.isCompleted ? 13 : 19, fontWeight: 700, color: g.color, flex: 'none' }
     }, v.progressLabel)), /*#__PURE__*/React.createElement("div", {
       style: css('height:8px;border-radius:4px;background:#f0f0f2;overflow:hidden;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        height: '100%',
-        borderRadius: 4,
-        background: g.color,
-        width: v.isCompleted ? '100%' : v.progressWidth
-      }
+      style: { height: '100%', borderRadius: 4, background: g.color, width: v.isCompleted ? '100%' : v.progressWidth }
     })), !v.isCompleted && /*#__PURE__*/React.createElement("div", {
-      style: css('display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-top:10px;font-size:12px;color:#86868b;')
-    }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("b", { style: { color: '#1d1d1f', fontWeight: 700 } }, sharePct.toFixed(0), "%"), s.language === 'es' ? ' de tu ahorro mensual' : ' of your monthly savings'), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("b", { style: { color: monthPct >= 100 ? g.color : '#1d1d1f', fontWeight: 700 } }, monthPct.toFixed(0), "%"), s.language === 'es' ? ' cumplido este mes' : ' met this month'))), !v.isCompleted && /*#__PURE__*/React.createElement("div", { style: css('flex:none;display:flex;flex-direction:column;align-items:center;gap:5px;') }, /*#__PURE__*/React.createElement("button", { onClick: function (e) { e.stopPropagation(); setDepositAmount(''); setQuickAddGoalId(g.id); }, style: css('width:52px;height:52px;border-radius:50%;background:#f5f5f7;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;') }, /*#__PURE__*/React.createElement("svg", { viewBox: "0 0 24 24", width: 24, height: 24, fill: "none", stroke: "#0071e3", strokeWidth: 2, strokeLinecap: "round" }, /*#__PURE__*/React.createElement("path", { d: "M12 5v14" }), /*#__PURE__*/React.createElement("path", { d: "M5 12h14" }))), /*#__PURE__*/React.createElement("div", { style: css('font-size:12px;font-weight:700;color:#0071e3;text-align:center;line-height:1.15;') }, s.language === 'es' ? 'Asignar ahorro' : 'Assign savings'))));
+      style: css('display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;')
+    }, /*#__PURE__*/React.createElement("span", {
+      style: css('font-size:12.5px;color:#86868b;min-width:0;')
+    }, LX('This month: ', 'Este mes: '), /*#__PURE__*/React.createElement("b", {
+      style: { color: monthPct >= 100 ? g.color : '#1d1d1f', fontWeight: 700 }
+    }, (monthPct >= 100 ? '✓ ' : '') + fmt(Math.max(loggedThisMonth, 0))), LX(' of ', ' de '), fmt(v.monthlyBoosted)), /*#__PURE__*/React.createElement("button", {
+      onClick: function (e) { e.stopPropagation(); setDepositAmount(''); setQuickAddGoalId(g.id); },
+      style: css('flex:none;display:flex;align-items:center;gap:5px;padding:8px 14px;border-radius:999px;background:#eef5ff;border:none;color:#0071e3;font-size:13px;font-weight:700;cursor:pointer;')
+    }, /*#__PURE__*/React.createElement("svg", { viewBox: "0 0 24 24", width: 14, height: 14, fill: "none", stroke: "#0071e3", strokeWidth: 2.4, strokeLinecap: "round" }, /*#__PURE__*/React.createElement("path", { d: "M12 5v14" }), /*#__PURE__*/React.createElement("path", { d: "M5 12h14" })), LX('Add savings', 'Ahorrar'))));
   }).concat(sharedGoalsIn.map(function (r) {
     var d = r.item_data || {};
     var cur = d.current || 0, tgt = d.target || 0;
@@ -6777,7 +7030,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;align-items:center;margin-bottom: ' + (editingIncome ? '8' : '2') + 'px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;')
   }, s.language === 'es' ? 'Tu pago (fijo)' : 'Your pay (fixed)'), /*#__PURE__*/React.createElement("button", {
     onClick: () => editingIncome ? finishEditingIncome() : setEditingIncome(true),
     style: css('background:none;border:none;color:#0071e3;font-size:10.5px;font-weight:700;cursor:pointer;padding:0;')
@@ -6865,7 +7118,7 @@ function App() {
   }, s.payFrequency === 'biweekly' ? t('biweeklyLabel') : s.payFrequency === 'semimonthly' ? t('semimonthlyLabel') : t('monthlyLabel')))), /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border-radius:16px;padding:16px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:4px;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;margin-bottom:4px;')
   }, s.language === 'es' ? 'Depósitos recibidos' : 'Deposits received'), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11px;color:#86868b;margin-bottom:12px;line-height:1.4;')
   }, s.language === 'es' ? 'Cada depósito que has recibido, con su fecha.' : 'Every deposit you actually received, with its date.'), (() => {
@@ -6972,7 +7225,7 @@ function App() {
   }, t('savingsLogged'))), /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border-radius:16px;padding:16px;margin-bottom:16px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:4px;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;margin-bottom:4px;')
   }, s.language === 'es' ? 'Total registrado' : 'Total logged'), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:22px;font-weight:800;color:#1d1d1f;')
   }, fmt((sgSource.savingsLog || []).reduce((a, e) => a + e.amount, 0))), /*#__PURE__*/React.createElement("div", {
@@ -6990,7 +7243,11 @@ function App() {
     style: css('color:#ff3b30;font-weight:600;')
   }, t('withdrawalLabel') + ' · ' + entry.label), entry.reason && /*#__PURE__*/React.createElement("span", {
     style: css('font-size:11.5px;color:#86868b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;')
-  }, entry.reason)) : /*#__PURE__*/React.createElement("span", null, entry.label), editingSavingsEntryId === entry.id ? /*#__PURE__*/React.createElement("span", {
+  }, entry.reason)) : entry.note ? /*#__PURE__*/React.createElement("span", {
+    style: css('display:flex;flex-direction:column;min-width:0;')
+  }, /*#__PURE__*/React.createElement("span", null, entry.label), /*#__PURE__*/React.createElement("span", {
+    style: css('font-size:11.5px;color:#86868b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;')
+  }, entry.note)) : /*#__PURE__*/React.createElement("span", null, entry.label), editingSavingsEntryId === entry.id ? /*#__PURE__*/React.createElement("span", {
     style: css('display:flex;align-items:center;gap:6px;')
   }, /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "decimal",
@@ -7161,7 +7418,7 @@ function App() {
   }, s.language === 'es' ? 'Sesión iniciada' : 'Signed in'))), /*#__PURE__*/React.createElement("div", {
     style: css('margin-bottom:16px;')
   }, /*#__PURE__*/React.createElement("label", {
-    style: css('display:block;font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:7px;')
+    style: css('display:block;font-size:10.5px;color:#86868b;font-weight:600;margin-bottom:7px;')
   }, s.language === 'es' ? 'Tu nombre (para compartir)' : 'Your name (for sharing)'), /*#__PURE__*/React.createElement("input", {
     type: "text", value: s.profileName || '',
     placeholder: s.language === 'es' ? 'Ej. María' : 'e.g. Maria',
@@ -7175,7 +7432,7 @@ function App() {
   }, s.language === 'es' ? 'Cerrar sesión' : 'Sign out'), /*#__PURE__*/React.createElement("div", {
     style: css('border-top:1px solid #f5f5f7;margin-top:16px;padding-top:16px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;')
+    style: css('font-size:10.5px;color:#86868b;font-weight:600;margin-bottom:8px;')
   }, s.language === 'es' ? 'Respaldo en la nube' : 'Cloud backup'), cloudSyncError && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11.5px;color:#ff3b30;margin-bottom:6px;')
   }, "⚠ ", cloudSyncError), /*#__PURE__*/React.createElement("div", {
@@ -7223,12 +7480,12 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('font-size:13px;color:#6e6e73;margin-bottom:14px;line-height:1.4;')
   }, s.language === 'es' ? 'Inicia sesión — tus datos se van a guardar y traer automáticamente entre dispositivos.' : "Log in — your data will automatically save and pull in across your devices."), /*#__PURE__*/React.createElement("button", {
-    onClick: () => setShowLoginFromWelcome(true),
+    onClick: () => { setAuthMode('login'); setShowLoginFromWelcome(true); },
     style: css('width:100%;background:#0071e3;color:#fff;border:none;padding:11px;border-radius:10px;font-size:13.5px;font-weight:700;cursor:pointer;')
   }, s.language === 'es' ? 'Iniciar sesión' : 'Log in'), authError && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11.5px;color:#ff3b30;margin-top:10px;')
   }, authError))), settingsView === 'profile' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('languageLabel')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:8px;margin-bottom:20px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -7294,7 +7551,7 @@ function App() {
   }))), typeof Notification !== 'undefined' && s.notificationsEnabled && Notification.permission === 'denied' && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11.5px;color:#ff9500;margin-top:-14px;margin-bottom:20px;line-height:1.35;')
   }, t('notifBlocked')), /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('profileQTitle')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;flex-direction:column;gap:8px;margin-bottom:20px;')
   }, ['allowance', 'salary', 'freelance'].map(p => /*#__PURE__*/React.createElement("button", {
@@ -7312,7 +7569,7 @@ function App() {
       cursor: 'pointer'
     }
   }, p === 'allowance' ? t('profileAllowance') : p === 'salary' ? t('profileSalary') : t('profileFreelance')))), /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('howOldQ')), /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "decimal",
     placeholder: t('yourAge'),
@@ -7320,7 +7577,7 @@ function App() {
     onChange: e => setStudentAge(parseInt(e.target.value, 10) || null),
     style: css('width:100%;padding:11px 12px;border:1px solid #d2d2d7;border-radius:12px;font-size:15px;background:#fbfbfd;margin-bottom:20px;')
   }), s.studentAge && s.studentAge < 18 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('investQ')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;flex-direction:column;gap:8px;margin-bottom:20px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -7350,7 +7607,7 @@ function App() {
       cursor: 'pointer'
     }
   }, t('investNo')))), s.incomeProfile === 'salary' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('employmentQ')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:8px;margin-bottom:16px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -7380,7 +7637,7 @@ function App() {
       cursor: 'pointer'
     }
   }, t('parttimeLabel'))), /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('payFreqQ')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:8px;margin-bottom:20px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -7425,7 +7682,7 @@ function App() {
   }, t('semimonthlyLabel'))), s.payFrequency === 'semimonthly' && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11px;color:#86868b;line-height:1.35;margin:-12px 0 18px;')
   }, t('semimonthlyHint'))), s.incomeProfile === 'freelance' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('fixedContractsQ')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:8px;margin-bottom:20px;')
   }, /*#__PURE__*/React.createElement("button", {
@@ -7462,13 +7719,13 @@ function App() {
     style: css('flex:1;padding:9px 10px;border:1px solid #e5e5ea;border-radius:10px;font-size:13px;background:#fbfbfd;')
   }, /*#__PURE__*/React.createElement("option", {
     value: 1
-  }, "Q1 (Jan–Mar)"), /*#__PURE__*/React.createElement("option", {
+  }, LX("Q1 (Jan–Mar)", "T1 (Ene–Mar)")), /*#__PURE__*/React.createElement("option", {
     value: 2
-  }, "Q2 (Apr–Jun)"), /*#__PURE__*/React.createElement("option", {
+  }, LX("Q2 (Apr–Jun)", "T2 (Abr–Jun)")), /*#__PURE__*/React.createElement("option", {
     value: 3
-  }, "Q3 (Jul–Sep)"), /*#__PURE__*/React.createElement("option", {
+  }, LX("Q3 (Jul–Sep)", "T3 (Jul–Sep)")), /*#__PURE__*/React.createElement("option", {
     value: 4
-  }, "Q4 (Oct–Dec)")), /*#__PURE__*/React.createElement("input", {
+  }, LX("Q4 (Oct–Dec)", "T4 (Oct–Dic)"))), /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "decimal",
     value: reportYear,
     onChange: e => setReportYear(parseInt(e.target.value, 10) || new Date().getFullYear()),
@@ -7484,7 +7741,7 @@ function App() {
   }, t('annualReport')))), settingsView === 'more' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     style: css('margin-bottom:24px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:12px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:12px;')
   }, t('backupTransfer'), /*#__PURE__*/React.createElement(InfoTip, {
     text: "Your data lives only on this device/browser. Export it here, then import that file on another device to bring your data along."
   })), /*#__PURE__*/React.createElement("div", {
@@ -7508,7 +7765,7 @@ function App() {
   }, importMessage)), /*#__PURE__*/React.createElement("div", {
     style: css('border-top:1px solid #e5e5ea;padding-top:16px;margin-bottom:24px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('feedback')), feedbackStatus === 'sent' ? /*#__PURE__*/React.createElement("div", {
     style: css('font-size:13px;color:#34c759;font-weight:600;background:#eafbf0;border-radius:10px;padding:12px;text-align:center;')
   }, s.language === 'es' ? '✓ ¡Enviado, gracias!' : '✓ Sent, thanks!') : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("textarea", {
@@ -7526,10 +7783,10 @@ function App() {
   }, s.language === 'es' ? 'No se pudo enviar. Intenta de nuevo.' : "Couldn't send. Try again."))), /*#__PURE__*/React.createElement("div", {
     style: css('border-top:1px solid #e5e5ea;padding-top:16px;margin-bottom:24px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('reset')), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:11.5px;color:#86868b;margin-bottom:10px;')
-  }, s.language === 'es' ? 'Empezar de cero en este dispositivo? Esto borra todo — exporta un respaldo primero si quieres conservarlo.' : 'Starting fresh on this device? This clears everything — export a backup first if you want to keep it.'), /*#__PURE__*/React.createElement("button", {
+  }, s.language === 'es' ? '¿Empezar de cero en este dispositivo? Esto borra todo — exporta un respaldo primero si quieres conservarlo.' : 'Starting fresh on this device? This clears everything — export a backup first if you want to keep it.'), /*#__PURE__*/React.createElement("button", {
     onClick: resetApp,
     style: css('width:100%;background:#fff2ef;color:#ff3b30;border:none;padding:10px;border-radius:10px;font-size:12.5px;font-weight:600;cursor:pointer;')
   }, t('resetApp'))))), s.tab === 'metas' && /*#__PURE__*/React.createElement(React.Fragment, null, !showGoalDetail && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
@@ -7541,7 +7798,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;')
   }, /*#__PURE__*/React.createElement("span", {
-    style: css('font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0071e3;')
+    style: css('font-size:10.5px;font-weight:700;letter-spacing:0.06em;color:#0071e3;')
   }, t('coachEyebrow')), coachTips.length > 1 && /*#__PURE__*/React.createElement("button", {
     onClick: () => setTab('guide'),
     style: css('background:none;border:none;color:#0071e3;font-size:11.5px;font-weight:600;cursor:pointer;padding:0;')
@@ -7634,11 +7891,11 @@ function App() {
       style: css('background:linear-gradient(135deg,#0071e3,#5ac8fa);border-radius:14px;padding:14px 16px;color:#fff;margin:12px 0 16px;')
     }, /*#__PURE__*/React.createElement("div", {
       style: css('font-size:12px;font-weight:600;opacity:0.9;')
-    }, "Unassigned each month"), /*#__PURE__*/React.createElement("div", {
+    }, LX("Unassigned each month", "Sin asignar cada mes")), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:20px;font-weight:800;margin-top:2px;')
-    }, fmt(unassigned), "/mo"), /*#__PURE__*/React.createElement("div", {
+    }, fmt(unassigned), LX("/mo", "/mes")), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:12px;opacity:0.9;margin-top:2px;')
-    }, "Not covered by any goal's % — raise a goal's share below to put it to work.")) : null;
+    }, LX("Not covered by any goal's % — raise a goal's share below to put it to work.", "Ninguna meta cubre este monto: sube el % de alguna meta para ponerlo a trabajar."))) : null;
   })(), overAllocatedWarning && /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff2ef;border-radius:12px;padding:12px 14px;font-size:13px;color:#ff3b30;margin-bottom:14px;')
   }, overAllocatedWarning), /*#__PURE__*/React.createElement("div", {
@@ -7701,11 +7958,11 @@ function App() {
       style: {
         marginTop: 'auto'
       }
-    }, /*#__PURE__*/React.createElement(GoalSparkline, {
+    }, sparkHasShape(spark.actual) ? /*#__PURE__*/React.createElement(GoalSparkline, {
       actual: spark.actual,
       color: g.color,
       height: 30
-    })));
+    }) : null));
   }), s.goals.length < 6 && !s.goals.some(g => g.name === 'Emergency Fund' || g.name === 'Fondo de emergencia') && /*#__PURE__*/React.createElement("button", {
     onClick: () => setShowEmergencyFundPicker(true),
     style: css('background:#eef6ff;border:1.5px dashed #0071e3;border-radius:18px;padding:14px 8px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;cursor:pointer;min-height:138px;')
@@ -7721,7 +7978,7 @@ function App() {
     style: css('font-size:22px;color:#0071e3;line-height:1;')
   }, "+"), /*#__PURE__*/React.createElement("span", {
     style: css('font-size:11px;color:#0071e3;font-weight:600;')
-  }, "Goal")), sharedGoalsIn.map(function (r) {
+  }, LX("Goal", "Meta"))), sharedGoalsIn.map(function (r) {
     var d = r.item_data || {};
     var cur = d.current || 0, tgt = d.target || 0;
     var pct = tgt > 0 ? Math.min(100, cur / tgt * 100) : 0;
@@ -7830,7 +8087,7 @@ function App() {
     style: css('display:block;width:100%;text-align:center;background:none;border:none;color:#86868b;font-size:13px;font-weight:600;cursor:pointer;padding:6px;margin-top:2px;')
   }, s.language === 'es' ? 'Cancelar' : 'Cancel')))), s.goals.length >= 6 && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:12px;color:#86868b;margin:-10px 0 16px;')
-  }, "You already have 6 goals — the max. Fewer goals helps you prioritize."), !s.seenTabIntro.metas && s.goals.length === 0 && /*#__PURE__*/React.createElement("div", {
+  }, LX("You already have 6 goals — the max. Fewer goals helps you prioritize.", "Ya tienes 6 metas, el máximo. Tener menos metas te ayuda a priorizar.")), !s.seenTabIntro.metas && s.goals.length === 0 && /*#__PURE__*/React.createElement("div", {
     className: "tip-banner",
     style: css('display:flex;align-items:center;gap:12px;background:#fff;border-radius:16px;padding:16px 18px;margin-bottom:16px;box-shadow:0 8px 24px rgba(0,0,0,0.10);')
   }, /*#__PURE__*/React.createElement("div", {
@@ -7864,7 +8121,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:grid;grid-template-columns:1fr 1fr;gap:10px;')
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;margin-bottom:8px;')
   }, t('color')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:6px;flex-wrap:wrap;')
   }, PALETTE.concat(MORE_COLORS).map(hex => /*#__PURE__*/React.createElement("button", {
@@ -7881,7 +8138,7 @@ function App() {
       boxShadow: hex === sgSource.color ? '0 0 0 2px #fff, 0 0 0 3px ' + hex : 'none'
     }
   })))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;margin-bottom:8px;')
   }, t('icon')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:6px;flex-wrap:wrap;')
   }, ICONS.concat(MORE_ICONS).map(ic => /*#__PURE__*/React.createElement("button", {
@@ -7984,7 +8241,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;align-items:center;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;')
   }, t('target')), /*#__PURE__*/React.createElement("button", {
     onClick: () => setEditingTarget(v => !v),
     style: css('background:none;border:none;color:#0071e3;font-size:10px;font-weight:700;cursor:pointer;padding:0;')
@@ -8024,15 +8281,14 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;align-items:center;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;')
   }, t('current')), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
-      if (!editingCurrent) {
-        // Seed the text buffer with just MY share so typing starts from the right number.
-        const mine = (sg.current || 0) - goalOthersTotal(sgSource);
-        setMyShareEdit(mine ? String(Math.max(mine, 0)) : '');
-      }
-      setEditingCurrent(v => !v);
+      if (editingCurrent) { commitCurrentEdit(sgSource.id); return; }
+      // Seed the text buffer with just MY share so typing starts from the right number.
+      const mine = (sg.current || 0) - goalOthersTotal(sgSource);
+      setMyShareEdit(mine ? String(Math.max(mine, 0)) : '');
+      setEditingCurrent(true);
     },
     style: css('background:none;border:none;color:#0071e3;font-size:10px;font-weight:700;cursor:pointer;padding:0;')
   }, editingCurrent ? t('done') : t('edit'))), (function () {
@@ -8080,32 +8336,11 @@ function App() {
         type: "text", inputMode: "decimal", autoFocus: true,
         value: myShareEdit,
         onChange: function (e) {
-          var raw = e.target.value.replace(/[^0-9.]/g, '');
-          setMyShareEdit(raw);
-          var newMine = parseFloat(raw) || 0;
-          patch(function (cur) {
-            var g = (cur.goals || []).find(function (x) { return x.id === sgSource.id; });
-            if (!g) return {};
-            var linkedList = (cur.investments || []).filter(function (i) { return i.goalId === sgSource.id; });
-            var total = (g.current || 0) + linkedList.reduce(function (a, i) { return a + (i.amount || 0); }, 0);
-            var delta = newMine - (total - othersTotal);
-            if (!delta) return {};
-            // The money lives in the linked fund when there is one, so correct it there.
-            if (linkedList.length) {
-              var fid = linkedList[0].id;
-              return { investments: cur.investments.map(function (i) {
-                return i.id !== fid ? i : Object.assign({}, i, {
-                  amount: Math.max((i.amount || 0) + delta, 0),
-                  currentValue: Math.max((i.currentValue || 0) + delta, 0)
-                });
-              }) };
-            }
-            return { goals: cur.goals.map(function (x) {
-              return x.id !== sgSource.id ? x : Object.assign({}, x, { current: Math.max((x.current || 0) + delta, 0) });
-            }) };
-          });
+          // Only the text changes while typing; the goal is updated when you tap Done,
+          // after saying whether it was a contribution, a withdrawal or a correction.
+          setMyShareEdit(e.target.value.replace(/[^0-9.]/g, ''));
         },
-        onKeyDown: function (e) { if (e.key === 'Enter') setEditingCurrent(false); },
+        onKeyDown: function (e) { if (e.key === 'Enter') commitCurrentEdit(sgSource.id); },
         style: css('width:100%;padding:6px 8px 6px 18px;border:1px solid #e5e5ea;border-radius:8px;font-size:15px;font-weight:700;background:#fbfbfd;')
       })), shared && /*#__PURE__*/React.createElement("div", {
         style: css('font-size:10px;color:#86868b;margin-top:6px;line-height:1.35;')
@@ -8128,7 +8363,7 @@ function App() {
       }, /*#__PURE__*/React.createElement("span", { style: css('overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;') }, nameOfContrib(k)), /*#__PURE__*/React.createElement("b", { style: { color: '#1d1d1f', fontSize: 14, flex: 'none' } }, fmt(byMap[k])));
     }), /*#__PURE__*/React.createElement("div", {
       style: css('display:flex;justify-content:space-between;align-items:baseline;font-size:12px;font-weight:700;color:#1d1d1f;border-top:1px solid #f0f0f2;margin-top:6px;padding-top:6px;')
-    }, /*#__PURE__*/React.createElement("span", null, "Total"), /*#__PURE__*/React.createElement("span", { style: { fontSize: 15 } }, fmt(sg.current))));
+    }, /*#__PURE__*/React.createElement("span", null, LX("Total", "Total")), /*#__PURE__*/React.createElement("span", { style: { fontSize: 15 } }, fmt(sg.current))));
   })())), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:12px;align-items:center;margin-bottom:10px;flex-wrap:wrap;')
   }, /*#__PURE__*/React.createElement("div", {
@@ -8150,7 +8385,10 @@ function App() {
   }, t('logSavings')), goalCur(sgSource) > 0 && /*#__PURE__*/React.createElement("button", {
     onClick: () => { setWithdrawAmount(''); setWithdrawReason(''); setWithdrawGoalId(sgSource.id); },
     style: css('width:100%;background:#fff2ef;color:#ff3b30;border:none;border-radius:10px;padding:10px;font-size:11.5px;font-weight:600;cursor:pointer;margin-top:8px;')
-  }, t('withdrawFromGoal'))), (() => {
+  }, t('withdrawFromGoal')), goalCur(sgSource) > 0 && s.goals.some(g => g.id !== sgSource.id) && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setGoalMove({ goalId: sgSource.id, mode: 'move', amount: '', toId: null, picking: true }),
+    style: css('width:100%;background:#f5f5f7;color:#1d1d1f;border:none;border-radius:10px;padding:10px;font-size:11.5px;font-weight:600;cursor:pointer;margin-top:8px;')
+  }, LX('Move to another goal', 'Mover a otra meta'))), (() => {
     const now = new Date();
     const monthEntries = (sgSource.savingsLog || []).filter(entry => {
       const p = parseMonthYearLabel(entry.label);
@@ -8529,7 +8767,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border:1px solid #f0f0f2;border-radius:14px;padding:12px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;margin-bottom:8px;')
   }, t('color')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:6px;flex-wrap:wrap;align-items:center;')
   }, PALETTE.map(hex => /*#__PURE__*/React.createElement("button", {
@@ -8572,7 +8810,7 @@ function App() {
   })))))), /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border:1px solid #f0f0f2;border-radius:14px;padding:12px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:10px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;')
+    style: css('font-size:10px;color:#86868b;font-weight:600;margin-bottom:8px;')
   }, t('icon')), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;gap:6px;flex-wrap:wrap;align-items:center;')
   }, ICONS.map(ic => /*#__PURE__*/React.createElement("button", {
@@ -8782,7 +9020,7 @@ function App() {
     style: css('display:flex;align-items:center;gap:10px;margin-bottom:16px;')
   }, /*#__PURE__*/React.createElement("div", {
     style: css('font-size:22px;font-weight:700;letter-spacing:-0.01em;')
-  }, "Expenses", /*#__PURE__*/React.createElement(InfoTip, {
+  }, LX("Expenses", "Gastos"), /*#__PURE__*/React.createElement(InfoTip, {
     text: "Tap a day to view or log expenses. Tap the month to see the full summary."
   }))), !showDayLog && /*#__PURE__*/React.createElement("div", {
     ref: expensesCalRef,
@@ -8872,7 +9110,7 @@ function App() {
     return /*#__PURE__*/React.createElement("div", {
       style: css('margin-bottom:18px;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:12px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:3px;')
+      style: css('font-size:12px;font-weight:600;color:#86868b;margin-bottom:3px;')
     }, wd), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:26px;font-weight:800;color:#1d1d1f;letter-spacing:-0.02em;')
     }, MONTH_NAMES[d.getMonth()] + ' ' + d.getDate() + ', ' + d.getFullYear()));
@@ -8953,13 +9191,13 @@ function App() {
   }, t('log')))), /*#__PURE__*/React.createElement("div", {
     style: css('margin-top:18px;border-top:1px solid #f0f0f2;padding-top:14px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:11.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:11.5px;color:#86868b;font-weight:600;margin-bottom:10px;')
   }, s.language === 'es' ? 'Registrado este día' : 'Logged this day'), selectedDayActualEntries.length === 0 && selectedDayPlannedEntries.length === 0 && /*#__PURE__*/React.createElement("div", {
     style: css('font-size:12.5px;color:#86868b;')
   }, s.language === 'es' ? 'Nada registrado en este día aún.' : "Nothing logged for this day yet."), selectedDayActualEntries.map(entry => /*#__PURE__*/React.createElement("div", {
     key: entry.id,
     style: css('display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:8px 0;border-bottom:1px solid #f0f0f2;')
-  }, /*#__PURE__*/React.createElement("span", null, entry.name || 'Expense', /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, entry.name || LX('Expense', 'Gasto'), /*#__PURE__*/React.createElement("span", {
     style: css('color:#86868b;font-size:11px;')
   }, " · ", entry.recurring ? 'recurring' : 'non-recurring', " · spent", entry.cardId != null && cardLabelOf(entry.cardId) ? ' · ' + cardLabelOf(entry.cardId) : '')), /*#__PURE__*/React.createElement("span", {
     style: css('display:flex;align-items:center;gap:8px;')
@@ -8976,7 +9214,7 @@ function App() {
   }, fmt(p.amount), /*#__PURE__*/React.createElement("button", {
     onClick: () => markPlannedAsSpent(p.id),
     style: css('background:#f0f0f2;border:none;color:#1d1d1f;border-radius:7px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer;')
-  }, "Already spent"), /*#__PURE__*/React.createElement("button", {
+  }, LX("Already spent", "Ya gastado")), /*#__PURE__*/React.createElement("button", {
     onClick: () => removePlannedExpense(p.id),
     style: css('background:none;border:none;color:#ff3b30;cursor:pointer;font-size:14px;')
   }, "×")))))), cardsSection(), /*#__PURE__*/React.createElement("button", {
@@ -8985,10 +9223,10 @@ function App() {
   }, s.language==='es'?'Plan de presupuesto':'Budget plan'), true && /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border-radius:16px;padding:16px;margin-bottom:14px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:4px;')
-  }, "Expense summary — ", MONTH_NAMES[s.logMonth], " ", s.logYear), /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:4px;')
+  }, LX("Expense summary — ", "Resumen de gastos: "), MONTH_NAMES[s.logMonth], " ", s.logYear), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:12.5px;color:#86868b;margin-bottom:12px;')
-  }, "Comparison between what you planned and what you actually spent (everything included)."), payPeriod && s.logYear === ctx.today.getFullYear() && s.logMonth === ctx.today.getMonth() && /*#__PURE__*/React.createElement("div", {
+  }, LX("Comparison between what you planned and what you actually spent (everything included).", "Lo que planeaste comparado con lo que de verdad gastaste (todo incluido).")), payPeriod && s.logYear === ctx.today.getFullYear() && s.logMonth === ctx.today.getMonth() && /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;align-items:baseline;gap:10px;background:#f2f7ff;border-radius:10px;padding:9px 11px;margin-bottom:12px;font-size:12.5px;')
   }, /*#__PURE__*/React.createElement("span", {
     style: css('font-weight:600;color:#1d1d1f;min-width:0;')
@@ -9012,7 +9250,7 @@ function App() {
     style: {
       fontWeight: 600
     }
-  }, "Total spent"), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("b", null, fmt(resumenActualTotalNum)), " / ", fmt(resumenPlannedTotalNum))), /*#__PURE__*/React.createElement("div", {
+  }, LX("Total spent", "Total gastado")), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("b", null, fmt(resumenActualTotalNum)), " / ", fmt(resumenPlannedTotalNum))), /*#__PURE__*/React.createElement("div", {
     style: css('height:8px;border-radius:4px;background:#f0f0f2;overflow:hidden;')
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -9027,7 +9265,7 @@ function App() {
       color: pctColor(resumenTotalPct),
       marginTop: 4
     }
-  }, resumenTotalPct.toFixed(0), "% of budget", resumenTotalPct > 100 ? ' — over budget' : ' · ' + fmt(resumenPlannedTotalNum - resumenActualTotalNum) + ' left over so far')), fixedResumenRows.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }, resumenTotalPct.toFixed(0), LX("% of budget", "% del presupuesto"), resumenTotalPct > 100 ? LX(' — over budget', ': te pasaste del presupuesto') : ' · ' + fmt(resumenPlannedTotalNum - resumenActualTotalNum) + LX(' left over so far', ' te quedan por ahora'))), fixedResumenRows.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: css('display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-bottom:14px;')
   }, fixedResumenRows.map((cr, i) => /*#__PURE__*/React.createElement("div", {
     key: i,
@@ -9129,7 +9367,7 @@ function App() {
         background: NONRECURRING_COLOR,
         flex: 'none'
       }
-    }), "Non-recurring (one-off)", /*#__PURE__*/React.createElement("span", {
+    }), LX("Non-recurring (one-off)", "No recurrentes (únicos)"), /*#__PURE__*/React.createElement("span", {
       style: css('color:#c7c7cc;font-size:9px;')
     }, openExpenseCat === NONREC_KEY ? '▲' : '▼')), /*#__PURE__*/React.createElement("span", null, fmt(resumenActualNonRecurringNum), " / ", fmt(s.nonRecurringBudget || 0))), /*#__PURE__*/React.createElement("div", {
       style: css('height:6px;border-radius:3px;background:#f0f0f2;overflow:hidden;')
@@ -9224,7 +9462,7 @@ function App() {
         assigned = 0;
       s.goals.forEach(function (g) {
         var done = g.target > 0 && goalCurrentTotal(g, s.investments) >= g.target;
-        var p = done ? 0 : g.mode === 'manual' ? g.percent || 0 : ctx.autoPercentEach;
+        var p = done ? 0 : g.mode === 'manual' ? g.percent || 0 : ctx.autoPercentFor(g);
         var sh = Math.round(L * p / 100);
         if (sh > 0) {
           byGoal[g.id] = sh;
@@ -9319,7 +9557,7 @@ function App() {
     }, t('msSpent')), /*#__PURE__*/React.createElement("b", null, fmt(pmSpent))), catRows.length > 0 && /*#__PURE__*/React.createElement("div", {
       style: css('margin:8px 0;padding:8px 0;border-top:1px solid #f5f5f7;border-bottom:1px solid #f5f5f7;')
     }, /*#__PURE__*/React.createElement("div", {
-      style: css('font-size:10.5px;color:#86868b;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:6px;')
+      style: css('font-size:10.5px;color:#86868b;font-weight:600;margin-bottom:6px;')
     }, t('msByCategory')), catRows.map(function (r) {
       return /*#__PURE__*/React.createElement("div", {
         key: r.name,
@@ -9386,10 +9624,10 @@ function App() {
     }, t('msKeepSpending')))) : /*#__PURE__*/React.createElement("div", {
       style: css('font-size:13px;color:#86868b;text-align:center;padding:20px;')
     }, t('msNoLeftover')));
-  })(), s.tab === 'budgetPlan' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement('div', { style: css('display:flex;align-items:center;gap:10px;margin-bottom:6px;') }, /*#__PURE__*/React.createElement('button', { onClick: function(){ setTab('gastos'); }, style: css('background:#f5f5f7;border:none;width:34px;height:34px;border-radius:10px;cursor:pointer;font-size:20px;color:#1d1d1f;display:flex;align-items:center;justify-content:center;line-height:1;') }, '\u2039'), /*#__PURE__*/React.createElement('div', { style: css('font-size:22px;font-weight:700;letter-spacing:-0.01em;') }, s.language==='es'?'Plan de presupuesto':'Budget Plan')), /*#__PURE__*/React.createElement('div', { style: css('font-size:13px;color:#86868b;margin-bottom:16px;line-height:1.4;') }, s.language==='es'?'Esta es la base de tus gastos. Def\u00EDnelo primero y aj\u00FAstalo con el tiempo.':'This is the base for your expenses. Set it up first, then adjust it over time.'), /*#__PURE__*/React.createElement('div', { style: css('background:linear-gradient(135deg,#0071e3,#5ac8fa);border-radius:16px;padding:16px;margin-bottom:14px;color:#fff;') }, /*#__PURE__*/React.createElement('div', { style: css('font-size:11.5px;opacity:0.85;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:8px;') }, s.language==='es'?'Resumen del plan':'Plan summary'), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px;') }, /*#__PURE__*/React.createElement('span', { style: css('opacity:0.9;') }, s.language==='es'?'Ingreso mensual':'Monthly income'), /*#__PURE__*/React.createElement('b', null, fmt(ctx.monthlyIncome))), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px;') }, /*#__PURE__*/React.createElement('span', { style: css('opacity:0.9;') }, s.language==='es'?'Presupuesto planeado':'Planned budget'), /*#__PURE__*/React.createElement('b', null, fmt(monthlyTotal))), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:14px;font-weight:700;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.25);') }, /*#__PURE__*/React.createElement('span', null, s.language==='es'?'Te queda para ahorrar':'Left to save'), /*#__PURE__*/React.createElement('span', null, fmt(Math.max(ctx.monthlyIncome - monthlyTotal, 0))))), /*#__PURE__*/React.createElement("div", {
+  })(), s.tab === 'budgetPlan' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement('div', { style: css('display:flex;align-items:center;gap:10px;margin-bottom:6px;') }, /*#__PURE__*/React.createElement('button', { onClick: function(){ setTab('gastos'); }, style: css('background:#f5f5f7;border:none;width:34px;height:34px;border-radius:10px;cursor:pointer;font-size:20px;color:#1d1d1f;display:flex;align-items:center;justify-content:center;line-height:1;') }, '\u2039'), /*#__PURE__*/React.createElement('div', { style: css('font-size:22px;font-weight:700;letter-spacing:-0.01em;') }, s.language==='es'?'Plan de presupuesto':'Budget Plan')), /*#__PURE__*/React.createElement('div', { style: css('font-size:13px;color:#86868b;margin-bottom:16px;line-height:1.4;') }, s.language==='es'?'Esta es la base de tus gastos. Def\u00EDnelo primero y aj\u00FAstalo con el tiempo.':'This is the base for your expenses. Set it up first, then adjust it over time.'), /*#__PURE__*/React.createElement('div', { style: css('background:linear-gradient(135deg,#0071e3,#5ac8fa);border-radius:16px;padding:16px;margin-bottom:14px;color:#fff;') }, /*#__PURE__*/React.createElement('div', { style: css('font-size:11.5px;opacity:0.85;font-weight:600;margin-bottom:8px;') }, s.language==='es'?'Resumen del plan':'Plan summary'), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px;') }, /*#__PURE__*/React.createElement('span', { style: css('opacity:0.9;') }, s.language==='es'?'Ingreso mensual':'Monthly income'), /*#__PURE__*/React.createElement('b', null, fmt(ctx.monthlyIncome))), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px;') }, /*#__PURE__*/React.createElement('span', { style: css('opacity:0.9;') }, s.language==='es'?'Presupuesto planeado':'Planned budget'), /*#__PURE__*/React.createElement('b', null, fmt(monthlyTotal))), /*#__PURE__*/React.createElement('div', { style: css('display:flex;justify-content:space-between;font-size:14px;font-weight:700;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.25);') }, /*#__PURE__*/React.createElement('span', null, s.language==='es'?'Te queda para ahorrar':'Left to save'), /*#__PURE__*/React.createElement('span', null, fmt(Math.max(ctx.monthlyIncome - monthlyTotal, 0))))), /*#__PURE__*/React.createElement("div", {
     style: css('background:#fff;border-radius:16px;padding:16px;')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:13px;font-weight:600;color:#86868b;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:10px;')
+    style: css('font-size:13px;font-weight:600;color:#86868b;margin-bottom:10px;')
   }, t('plannedBudget'), /*#__PURE__*/React.createElement(InfoTip, {
     text: "Mark \"Fixed\" for costs that are always the same (rent, insurance) — those auto-fill when you log them. Leave unmarked for things that vary (groceries, gas)."
   })), s.expenseCategories.map((row, i) => /*#__PURE__*/React.createElement("div", {
@@ -9446,7 +9684,7 @@ function App() {
       cursor: 'pointer',
       whiteSpace: 'nowrap'
     }
-  }, row.fixed ? '✓ Fixed' : 'Fixed'), row.fixed && s.payFrequency && s.payFrequency !== 'monthly' && /*#__PURE__*/React.createElement("input", {
+  }, row.fixed ? LX('✓ Fixed', '✓ Fijo') : LX('Fixed', 'Fijo')), row.fixed && s.payFrequency && s.payFrequency !== 'monthly' && /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "numeric", min: "1", max: "31",
     placeholder: t('dueDayPh'),
     "aria-label": t('dueDayPh'),
@@ -9482,14 +9720,14 @@ function App() {
     style: css('font-size:14px;')
   }, t('nonRecurringAllowance')), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:10.5px;color:#86868b;')
-  }, "Outings, one-off buys — a monthly cap for everything that isn't a fixed category")), /*#__PURE__*/React.createElement("input", {
+  }, LX("Outings, one-off buys — a monthly cap for everything that isn't a fixed category", "Salidas, compras únicas: un tope mensual para todo lo que no es una categoría fija"))), /*#__PURE__*/React.createElement("input", {
     type: "number", inputMode: "decimal",
     value: s.nonRecurringBudget || '',
     onChange: onNonRecurringBudget,
     style: css('width:80px;border:1px solid #e5e5ea;border-radius:8px;padding:6px 8px;font-size:13px;background:#fbfbfd;')
   })), /*#__PURE__*/React.createElement("div", {
     style: css('display:flex;justify-content:space-between;font-weight:700;font-size:13.5px;margin-top:10px;padding-top:8px;border-top:1px solid #f0f0f2;')
-  }, /*#__PURE__*/React.createElement("span", null, "Monthly total"), /*#__PURE__*/React.createElement("span", null, fmt(monthlyTotal)))), s.expenseCategories.length === 0 && !s.skippedBudgetSetup && (() => {
+  }, /*#__PURE__*/React.createElement("span", null, LX("Monthly total", "Total mensual")), /*#__PURE__*/React.createElement("span", null, fmt(monthlyTotal)))), s.expenseCategories.length === 0 && !s.skippedBudgetSetup && (() => {
     const isMinor = s.incomeProfile === 'allowance' && s.studentAge && s.studentAge < 18;
     const presetsEn = isMinor ? ['Phone', 'Subscriptions', 'Gym', 'Clothes & shopping', 'Going out with friends', 'School supplies'] : ['Rent/Mortgage', 'Utilities', 'Phone', 'Internet', 'Car payment', 'Insurance', 'Subscriptions', 'Groceries', 'Gym', 'Debt payment'];
     const presetsEs = isMinor ? ['Teléfono', 'Suscripciones', 'Gimnasio', 'Ropa y compras', 'Salidas con amigos', 'Útiles escolares'] : ['Renta/Hipoteca', 'Servicios (luz/agua)', 'Teléfono', 'Internet', 'Pago del carro', 'Seguro', 'Suscripciones', 'Mercado', 'Gimnasio', 'Pago de deuda'];
@@ -9562,8 +9800,8 @@ function App() {
   })), /*#__PURE__*/React.createElement("div", {
     style: css('background:linear-gradient(135deg,#0071e3,#5ac8fa);border-radius:20px;padding:22px;color:#fff;margin-bottom:18px;box-shadow:0 16px 40px rgba(0,113,227,0.25);')
   }, /*#__PURE__*/React.createElement("div", {
-    style: css('font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;opacity:0.85;')
-  }, "Total extra / month"), /*#__PURE__*/React.createElement("div", {
+    style: css('font-size:12px;font-weight:600;opacity:0.85;')
+  }, LX("Total extra / month", "Total extra al mes")), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:36px;font-weight:700;margin:4px 0 10px;')
   }, fmt(hustleTotal)), /*#__PURE__*/React.createElement("div", {
     style: css('font-size:13.5px;line-height:1.5;opacity:0.95;')
@@ -9572,13 +9810,13 @@ function App() {
     let badgeLabel = '',
       badgeColor = '';
     if (streak >= 12) {
-      badgeLabel = 'Gold';
+      badgeLabel = LX('Gold', 'Oro');
       badgeColor = '#ff9500';
     } else if (streak >= 6) {
-      badgeLabel = 'Silver';
+      badgeLabel = LX('Silver', 'Plata');
       badgeColor = '#8e8e93';
     } else if (streak >= 3) {
-      badgeLabel = 'Bronze';
+      badgeLabel = LX('Bronze', 'Bronce');
       badgeColor = '#cd7f32';
     }
     const checkedThisMonth = h.lastMonth === currentKey;
@@ -9601,7 +9839,7 @@ function App() {
       style: css('flex:1;min-width:90px;')
     }, /*#__PURE__*/React.createElement("label", {
       style: css('display:block;font-size:11px;color:#86868b;font-weight:600;margin-bottom:4px;')
-    }, "Amount / month"), /*#__PURE__*/React.createElement("input", {
+    }, LX("Amount / month", "Monto al mes")), /*#__PURE__*/React.createElement("input", {
       type: "number", inputMode: "decimal",
       value: h.amount || '',
       onChange: e => updateHustle(h.id, 'amount', e.target.value),
@@ -9610,13 +9848,13 @@ function App() {
       style: css('flex:1;min-width:120px;')
     }, /*#__PURE__*/React.createElement("label", {
       style: css('display:block;font-size:11px;color:#86868b;font-weight:600;margin-bottom:4px;')
-    }, "Assign to goal"), /*#__PURE__*/React.createElement("select", {
+    }, LX("Assign to goal", "Asignar a meta")), /*#__PURE__*/React.createElement("select", {
       value: h.goalId || '',
       onChange: e => setHustleGoal(h.id, e.target.value ? parseFloat(e.target.value) : null),
       style: css('width:100%;padding:8px 10px;border:1px solid #e5e5ea;border-radius:9px;font-size:13px;background:#fbfbfd;')
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "General (all)"), goalOptionsFull.map(go => /*#__PURE__*/React.createElement("option", {
+    }, LX("General (all)", "General (todas)")), goalOptionsFull.map(go => /*#__PURE__*/React.createElement("option", {
       key: go.id,
       value: go.id
     }, go.name)))), badgeLabel && /*#__PURE__*/React.createElement("div", {
@@ -9645,9 +9883,9 @@ function App() {
       }
     }, checkedThisMonth ? t('checked') : t('checkIn'))), /*#__PURE__*/React.createElement("div", {
       style: css('font-size:11.5px;color:#86868b;margin-top:8px;')
-    }, "🔥 Streak: ", streak, " ", streak === 1 ? 'month' : 'months'), h.goalId && h.amount > 0 && !checkedThisMonth && /*#__PURE__*/React.createElement("div", {
+    }, LX("🔥 Streak: ", "🔥 Racha: "), streak, " ", streak === 1 ? LX('month', 'mes') : LX('months', 'meses')), h.goalId && h.amount > 0 && !checkedThisMonth && /*#__PURE__*/React.createElement("div", {
       style: css('font-size:11px;color:#0071e3;margin-top:4px;')
-    }, "Checking in adds ", fmt(h.amount), " to that goal's savings."));
+    }, LX("Checking in adds ", "Al marcarlo se suman "), fmt(h.amount), LX(" to that goal's savings.", " al ahorro de esa meta.")));
   }), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
       addHustle();
