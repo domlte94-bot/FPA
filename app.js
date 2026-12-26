@@ -2221,7 +2221,7 @@ function App() {
   // Push my item's data to its share rows. For goals we MERGE the savings log with
   // whatever is already in the row (union by id) so a write never drops the other
   // person's contributions; the total is derived as base + sum(all entries).
-  const pushShareUpdate = (type, itemId, snapshot, ownerMonthly) => {
+  const pushShareUpdate = (type, itemId, snapshot, ownerMonthly, onFail) => {
     if (!sbClient || !authUser) return;
     // Keep the display name current — if I change my profile name, everyone I've
     // shared with sees the new one. This runs for investments too: a view-only
@@ -2248,7 +2248,7 @@ function App() {
           var base = (snapshot.current || 0) - (snapshot.savingsLog || []).reduce(function (a, e) { return a + (e.amount || 0); }, 0);
           var current = base + log.reduce(function (a, e) { return a + (e.amount || 0); }, 0);
           return Object.assign({}, snapshot, { savingsLog: log, baseCurrent: base, current: current, plans: rowData.plans || {}, names: names, ownerMonthly: ownerMonthly || 0 });
-        }, 'sync', { owner_name: nm });
+        }, 'sync', { owner_name: nm }, 0, onFail);
       });
     });
   };
@@ -2330,11 +2330,13 @@ function App() {
   // updated_at); if someone did, it re-reads and tries again. Before this, two writes
   // landing close together silently dropped one of them — which is how a partner's
   // deposit could be accepted by the server and then vanish a moment later.
-  const writeShareRow = (shareId, build, where, rowExtra, attempt) => {
+  const writeShareRow = (shareId, build, where, rowExtra, attempt, onFail) => {
     if (!sbClient || !authUser || !shareId) return;
     const n = attempt || 0;
+    const fail = err => { noteShareError(where, err); if (onFail) onFail(); };
     sbClient.from('shares').select('*').eq('id', shareId).maybeSingle().then(({ data: fresh, error: readErr }) => {
-      if (noteShareError(where, readErr) || !fresh) return;
+      if (readErr) { fail(readErr); return; }
+      if (!fresh) return;
       const next = build(Object.assign({}, fresh.item_data || {}), fresh);
       if (!next) return; // nothing to change
       let q = sbClient.from('shares')
@@ -2342,11 +2344,14 @@ function App() {
         .eq('id', shareId);
       q = fresh.updated_at ? q.eq('updated_at', fresh.updated_at) : q.is('updated_at', null);
       q.select('id').then(res => {
-        if (noteShareError(where, res.error)) return;
+        if (res.error) { fail(res.error); return; }
         if (!res.data || res.data.length === 0) {
           // Zero rows: someone saved first (retry on their version) — or no permission.
-          if (n < 12) { setTimeout(() => writeShareRow(shareId, build, where, rowExtra, n + 1), 150 + n * 120 + Math.random() * 300); return; }
-          noteShareError(where, { message: 'Could not save: the goal kept changing or you don’t have permission. Try again.' });
+          if (n < 12) { setTimeout(() => writeShareRow(shareId, build, where, rowExtra, n + 1, onFail), 150 + n * 120 + Math.random() * 300); return; }
+          // Give up for now. onFail lets the caller (e.g. the owner's sync) forget this
+          // version so the next 15s cycle re-pushes it, instead of leaving the other
+          // person stuck on an old value forever.
+          fail({ message: 'Could not save: the goal kept changing or you don’t have permission. Try again.' });
           return;
         }
         setShareSyncError('');
@@ -2440,7 +2445,12 @@ function App() {
         : { item: item, o: myDisplayName() });
       if (pushedSigRef.current[r.id] === sig) return;
       pushedSigRef.current[r.id] = sig;
-      pushShareUpdate(r.item_type, r.item_id, item, ownerMonthly);
+      // If the push ultimately fails (e.g. it kept losing the compare-and-swap race),
+      // forget this signature so the next sync cycle re-pushes it — otherwise the other
+      // person can stay stuck on an old value even though mine saved long ago.
+      pushShareUpdate(r.item_type, r.item_id, item, ownerMonthly, () => {
+        if (pushedSigRef.current[r.id] === sig) delete pushedSigRef.current[r.id];
+      });
     });
   }, [state, sharesData, authUser]);
   const signInWithEmail = () => {
