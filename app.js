@@ -2258,17 +2258,15 @@ function App() {
     const now = new Date();
     // Built once, so a retry re-adds the SAME entry (same id) — never a duplicate.
     const entry = { id: Date.now() + Math.floor(Math.random() * 1000), label: (myDisplayName() || 'me') + ' · ' + MONTH_NAMES[now.getMonth()] + ' ' + now.getFullYear(), amount: amount, by: myEmail, ym: now.getFullYear() * 12 + now.getMonth() };
-    writeShareRow(share.id, data => {
-      const prevLog = data.savingsLog || [];
-      if (prevLog.some(e => e && e.id === entry.id)) return null; // already saved
-      // base = the part of current not represented by any log entry (kept stable).
-      const base = typeof data.baseCurrent === 'number' ? data.baseCurrent : ((data.current || 0) - prevLog.reduce((a, e) => a + (e.amount || 0), 0));
-      const log = [entry].concat(prevLog); // never trimmed: dropping old entries changes the total
-      data.savingsLog = log;
-      data.baseCurrent = base;
-      data.current = base + log.reduce((a, e) => a + (e.amount || 0), 0);
-      return data;
-    }, 'deposit');
+    // Atomic append on the server: the row is locked while the deposit is added, so a
+    // concurrent sync from the other person can't make this lose a race. That race is
+    // what used to show "couldn't save / the goal kept changing" even when the deposit
+    // had actually gone through. The function is idempotent on entry.id, so a resend is safe.
+    sbClient.rpc('deposit_to_share', { p_share_id: share.id, p_entry: entry }).then(res => {
+      if (noteShareError('deposit', res.error)) { fetchShares(); return; }
+      setShareSyncError('');
+      fetchShares();
+    });
   };
   const myNetInShared = itemData => sharedMineNet(itemData, myEmail);
   const withdrawFromSharedGoal = (share, abs, reason) => {
@@ -2347,7 +2345,7 @@ function App() {
         if (noteShareError(where, res.error)) return;
         if (!res.data || res.data.length === 0) {
           // Zero rows: someone saved first (retry on their version) — or no permission.
-          if (n < 5) { setTimeout(() => writeShareRow(shareId, build, where, rowExtra, n + 1), 120 + Math.random() * 300); return; }
+          if (n < 12) { setTimeout(() => writeShareRow(shareId, build, where, rowExtra, n + 1), 150 + n * 120 + Math.random() * 300); return; }
           noteShareError(where, { message: 'Could not save: the goal kept changing or you don’t have permission. Try again.' });
           return;
         }

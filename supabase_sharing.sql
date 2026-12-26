@@ -76,3 +76,68 @@ language sql security definer set search_path = public as $$
 $$;
 
 grant execute on function public.claim_pending_shares() to authenticated;
+
+-- ============================================================================
+--  Atomic deposit into a shared goal (v62)
+--  The app used to append a deposit with a read-modify-write guarded on
+--  updated_at, retrying only ~1s. When the owner's device was syncing the same
+--  row, every retry missed and the app showed "couldn't save / the goal kept
+--  changing" even though the deposit often DID land. This locks the row and
+--  appends in one statement, so there is no race. Idempotent on entry.id.
+-- ============================================================================
+create or replace function public.deposit_to_share(p_share_id uuid, p_entry jsonb)
+returns public.shares
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  r public.shares;
+  d jsonb;
+  prevlog jsonb;
+  newlog jsonb;
+  base numeric;
+  total numeric;
+  eid text := p_entry->>'id';
+begin
+  select * into r from public.shares where id = p_share_id for update;
+  if not found then raise exception 'share_not_found'; end if;
+
+  if not (
+      r.owner_id = auth.uid()
+      or (r.permission = 'edit' and (
+            r.recipient_id = auth.uid()
+            or lower(r.recipient_email) = lower(coalesce(auth.jwt() ->> 'email',''))))
+  ) then
+    raise exception 'not_allowed';
+  end if;
+
+  d := coalesce(r.item_data, '{}'::jsonb);
+  prevlog := case when jsonb_typeof(d->'savingsLog') = 'array' then d->'savingsLog' else '[]'::jsonb end;
+  if exists (select 1 from jsonb_array_elements(prevlog) e where e->>'id' = eid) then
+    return r;
+  end if;
+
+  if jsonb_typeof(d->'baseCurrent') = 'number' then
+    base := (d->>'baseCurrent')::numeric;
+  else
+    base := coalesce((d->>'current')::numeric, 0)
+          - coalesce((select sum((e->>'amount')::numeric) from jsonb_array_elements(prevlog) e), 0);
+  end if;
+
+  newlog := jsonb_build_array(p_entry) || prevlog;
+  total := base + coalesce((select sum((e->>'amount')::numeric) from jsonb_array_elements(newlog) e), 0);
+
+  d := jsonb_set(d, '{savingsLog}', newlog);
+  d := jsonb_set(d, '{baseCurrent}', to_jsonb(base));
+  d := jsonb_set(d, '{current}', to_jsonb(total));
+
+  update public.shares
+     set item_data = d, updated_at = now(), updated_by = auth.uid()
+   where id = p_share_id
+   returning * into r;
+  return r;
+end $$;
+
+revoke all on function public.deposit_to_share(uuid, jsonb) from public;
+grant execute on function public.deposit_to_share(uuid, jsonb) to authenticated;
